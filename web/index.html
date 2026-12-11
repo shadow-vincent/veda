@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Veda · 项目记忆工作台</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="workspace-shell">
+    <!-- Left Project Sidebar -->
+    <aside class="sidebar" aria-label="项目导航">
+      <div class="sidebar-top">
+        <a class="brand" href="./" aria-label="Veda 项目记忆">
+          <span class="brand-mark" aria-hidden="true">V</span>
+          <span class="brand-text">
+            <strong>Veda</strong>
+            <small>项目记忆</small>
+          </span>
+        </a>
+        <button id="newProjectButton" class="button button-subtle button-compact" type="button" title="新建项目">＋ 新建</button>
+      </div>
+
+      <div class="sidebar-section-label">我的项目</div>
+      <nav id="projectSidebarList" class="sidebar-projects" aria-label="项目列表"></nav>
+
+      <div class="sidebar-footer">
+        <button id="agentSetupButton" class="sidebar-footer-btn" type="button">接入助手（MCP）</button>
+        <button id="refreshButton" class="sidebar-footer-btn" type="button" title="刷新当前项目">↻ 刷新</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Area -->
+    <div class="workspace-main">
+      <!-- Mobile Compact Bar (visible on narrow viewports) -->
+      <header class="mobile-bar">
+        <a class="brand" href="./">Veda</a>
+        <div class="mobile-bar-controls">
+          <label class="sr-only" for="projectPicker">切换项目</label>
+          <select id="projectPicker" class="project-picker" disabled>
+            <option>正在读取项目…</option>
+          </select>
+          <button id="mobileNewProjectButton" class="button button-primary button-compact" type="button">新建</button>
+        </div>
+      </header>
+
+      <nav class="gateway-toolbar" aria-label="本机底账管理">
+        <button id="inboxButton" class="button button-subtle button-compact" type="button">认知收件箱</button>
+        <button id="tokensButton" class="button button-subtle button-compact" type="button">连接与令牌</button>
+      </nav>
+
+      <div id="appStatus" class="app-status" role="status" aria-live="polite"></div>
+
+      <main class="sheet" id="app" tabindex="-1">
+        <section id="emptyState" class="empty-state" hidden>
+          <p class="eyebrow">本机项目记忆</p>
+          <h1>还没有项目</h1>
+          <p>先创建一个项目，记下已拍板的口径或上传参考文件。以后无论在 Codex、Antigravity 还是「小v」里都能直接接上。</p>
+          <button id="emptyNewProjectButton" class="button button-primary" type="button">创建第一个项目</button>
+        </section>
+
+        <div id="loadingState" class="loading-state" role="status">正在读取本机项目…</div>
+
+        <div id="projectContent" hidden>
+          <!-- Clean Project Header -->
+          <header class="project-head" aria-labelledby="projectName">
+            <div class="project-title-block">
+              <div class="project-kicker-row">
+                <span class="eyebrow">当前项目</span>
+                <span class="version-pill">底账 <strong id="projectVersion">—</strong></span>
+              </div>
+              <h1 id="projectName">—</h1>
+              <p id="projectGoal" class="project-goal">—</p>
+            </div>
+            <div class="project-head-actions">
+              <button id="newRecordButton" class="button button-primary" type="button">＋ 记一条口径</button>
+              <details id="toolsMenu" class="tools-menu">
+                <summary class="button button-subtle">更多 ▾</summary>
+                <div class="tools-menu-panel" role="menu">
+                  <div class="tools-menu-group">交接与协同</div>
+                  <button id="checkpointButton" class="tools-menu-item" type="button" role="menuitem">完成交接（写停点）</button>
+                  <button id="taskContextButton" class="tools-menu-item" type="button" role="menuitem">生成任务简报（给 Agent）</button>
+                  <button id="reviewBoardButton" class="tools-menu-item" type="button" role="menuitem">交付位置复核</button>
+                  <div class="tools-menu-divider"></div>
+                  <div class="tools-menu-group">导出与携带</div>
+                  <a id="handoffDownload" class="tools-menu-item" download="HANDOFF.md" role="menuitem">导出交接稿（Markdown）</a>
+                  <button id="exportProjectButton" class="tools-menu-item" type="button" role="menuitem">打包携带此项目</button>
+                  <div class="tools-menu-divider"></div>
+                  <div class="tools-menu-group">实验功能</div>
+                  <button id="corePanelButton" class="tools-menu-item" type="button" role="menuitem" aria-label="待审提议（实验功能）">待审提议</button>
+                </div>
+              </details>
+            </div>
+          </header>
+
+          <!-- Compact Attention Pills (hidden when empty) -->
+          <div id="projectHealth" class="project-health" aria-label="项目待办概览"></div>
+          <div id="projectError" class="notice notice-error" role="alert" hidden></div>
+
+          <!-- Clean 4-Tab Navigation -->
+          <nav class="tab-bar" role="tablist" aria-label="项目视图切换">
+            <button id="tabBtnOverview" class="tab-btn is-active" type="button" role="tab" aria-selected="true" data-tab="overview">
+              总览与待拍板 <span id="tabBadgeOpen" class="tab-badge" hidden>0</span>
+            </button>
+            <button id="tabBtnDecisions" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="decisions">
+              已定口径 <span id="tabBadgeCurrent" class="tab-badge">0</span>
+            </button>
+            <button id="tabBtnAssets" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="assets">
+              文件原件 <span id="tabBadgeAssets" class="tab-badge">0</span>
+            </button>
+            <button id="tabBtnAudit" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="audit">
+              交接与历史
+            </button>
+          </nav>
+
+          <!-- TAB 1: Overview & Inbox (Default Human View) -->
+          <section id="panelOverview" class="tab-panel" data-panel="overview">
+            <div class="summary-grid" aria-label="项目摘要">
+              <button class="summary-card" type="button" data-jump-tab="decisions">
+                <span class="summary-label">已定口径</span>
+                <strong id="statCurrent" class="summary-value">0</strong>
+                <span class="summary-hint">正式生效的规则与判断</span>
+              </button>
+              <button class="summary-card is-attention" type="button" id="statOpenCard" data-jump-tab="overview">
+                <span class="summary-label">待我确认</span>
+                <strong id="statOpen" class="summary-value">0</strong>
+                <span class="summary-hint">候选、试行与待定事项</span>
+              </button>
+              <button class="summary-card" type="button" data-jump-tab="assets">
+                <span class="summary-label">固定原件</span>
+                <strong id="statAssets" class="summary-value">0</strong>
+                <span class="summary-hint">已登记可溯源的文档快照</span>
+              </button>
+            </div>
+
+            <div id="checkpointPreview" class="next-step-card" hidden>
+              <div class="next-step-head">
+                <span class="next-step-label">最近交接 · 下一步</span>
+                <button id="checkpointPreviewButton" class="link-button" type="button">查看交接详情 →</button>
+              </div>
+              <p id="checkpointPreviewText" class="next-step-body">—</p>
+            </div>
+
+            <section class="card-section" aria-labelledby="openTitle">
+              <div class="section-head">
+                <div>
+                  <h2 id="openTitle">待我确认与候选</h2>
+                  <p class="section-desc">尚未正式拍板的记录会停留在这里，点击任意条目可直接审阅、采用或修订。</p>
+                </div>
+                <span id="openCount" class="section-count">0 条</span>
+              </div>
+              <div id="openRecords" class="record-list"></div>
+            </section>
+
+            <section class="card-section" aria-labelledby="overviewRecentTitle">
+              <div class="section-head">
+                <div>
+                  <h2 id="overviewRecentTitle">最近生效的口径</h2>
+                  <p class="section-desc">只展示最近 5 条正式口径；点右侧可查看全部。</p>
+                </div>
+                <button class="link-button" type="button" data-jump-tab="decisions">查看全部口径 →</button>
+              </div>
+              <div id="overviewCurrentPreview" class="record-list"></div>
+            </section>
+          </section>
+
+          <!-- TAB 2: Adopted Decisions & Searchable Knowledge -->
+          <section id="panelDecisions" class="tab-panel" data-panel="decisions" hidden>
+            <section class="card-section" aria-labelledby="currentTitle">
+              <div class="section-head">
+                <div>
+                  <h2 id="currentTitle">已定口径（正式生效）</h2>
+                  <p class="section-desc">所有 Agent 在接手本项目时默认遵循这些已批准口径；点击条目可查看依据出处与修订史。</p>
+                </div>
+                <span id="currentCount" class="section-count">0 条</span>
+              </div>
+              <div id="currentRecords" class="record-list"></div>
+            </section>
+
+            <section class="card-section knowledge-section" aria-labelledby="knowledgeTitle">
+              <div class="section-head">
+                <div>
+                  <h2 id="knowledgeTitle">按关键词检索与可复用做法</h2>
+                  <p class="section-desc">跨记录快速搜索业务问题、已提炼的可复用方法或待复核方法。</p>
+                </div>
+              </div>
+              <div class="knowledge-filters">
+                <label class="sr-only" for="knowledgeQuery">搜索业务问题、关键词</label>
+                <input id="knowledgeQuery" type="search" placeholder="搜索业务问题、关键词…" autocomplete="off">
+                <label class="sr-only" for="knowledgeFilter">按方法状态筛选</label>
+                <select id="knowledgeFilter">
+                  <option value="all">全部积累</option>
+                  <option value="reusable">可复用做法</option>
+                  <option value="review">方法待复核</option>
+                </select>
+              </div>
+              <div id="knowledgeNotice" class="notice notice-warn" role="status" hidden></div>
+              <div id="knowledgeCount" class="knowledge-count" role="status" aria-live="polite"></div>
+              <ul id="knowledgeResults" class="knowledge-list" aria-label="项目积累"></ul>
+            </section>
+
+            <details class="subtle-fold">
+              <summary>备注与已否决的做法（<span id="otherCount">0 条</span>）</summary>
+              <div id="otherRecords" class="record-list"></div>
+            </details>
+          </section>
+
+          <!-- TAB 3: Fixed Assets / Documents -->
+          <section id="panelAssets" class="tab-panel" data-panel="assets" hidden>
+            <section class="card-section" aria-labelledby="assetsTitle">
+              <div class="section-head">
+                <div>
+                  <h2 id="assetsTitle">固定原件与参考文件</h2>
+                  <p class="section-desc">点击任意文件可在右侧直接阅读全文与检索关键词；上传后自动计算指纹留存。</p>
+                </div>
+                <div class="section-head-actions">
+                  <span id="assetCount" class="section-count">0 份</span>
+                  <button id="newAssetButton" class="button button-primary button-compact" type="button">＋ 上传文件</button>
+                </div>
+              </div>
+              <div id="assetsList" class="asset-list"></div>
+            </section>
+          </section>
+
+          <!-- TAB 4: Handoff & Audit Trail -->
+          <section id="panelAudit" class="tab-panel" data-panel="audit" hidden>
+            <div id="handoffRuns" class="handoff-runs"></div>
+
+            <section class="card-section checkpoint-section" aria-labelledby="checkpointTitle">
+              <div class="section-head">
+                <div>
+                  <h2 id="checkpointTitle">最近交接停点</h2>
+                  <p class="section-desc">记录上次做到哪一步、已核查与待核查事项，供人或 Agent 接续。</p>
+                </div>
+                <button id="editCheckpointButton" class="button button-compact" type="button">更新交接停点</button>
+              </div>
+              <div id="checkpointView" class="checkpoint-view"></div>
+            </section>
+
+            <section class="card-section history-section" aria-labelledby="historyTitle">
+              <div class="section-head">
+                <div>
+                  <h2 id="historyTitle">完整变更日志</h2>
+                  <p class="section-desc">按时间顺序记录每一次创建、修订、上传与交接事件。</p>
+                </div>
+                <button id="toggleHistoryButton" class="link-button" type="button" aria-expanded="false">展开</button>
+              </div>
+              <div id="historyList" class="history-list" hidden></div>
+            </section>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div id="drawerBackdrop" class="backdrop" hidden></div>
+  <aside id="drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" aria-hidden="true" hidden>
+    <div class="drawer-head">
+      <div class="drawer-heading">
+        <p id="drawerEyebrow" class="eyebrow">详情</p>
+        <h2 id="drawerTitle">—</h2>
+      </div>
+      <button id="drawerCloseButton" class="close-button" type="button" aria-label="关闭详情">×</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+    <div id="drawerFoot" class="drawer-foot"></div>
+  </aside>
+
+  <div id="modalBackdrop" class="backdrop modal-backdrop" hidden></div>
+  <section id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-hidden="true" hidden>
+    <div class="modal-head">
+      <h2 id="modalTitle">—</h2>
+      <button id="modalCloseButton" class="close-button" type="button" aria-label="关闭窗口">×</button>
+    </div>
+    <div id="modalBody" class="modal-body"></div>
+    <div id="modalFoot" class="modal-foot"></div>
+  </section>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
