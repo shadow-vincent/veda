@@ -54,6 +54,22 @@ def serve_command(vault, web, mcp):
     return [*VEDA, "--vault", str(vault), "serve", "--web-port", str(web), "--mcp-port", str(mcp)]
 
 
+def stop_process(child):
+    if child.poll() is not None:
+        return
+    if os.name == "nt":
+        # The venv redirector starts the real Python in a child process.
+        subprocess.run(["taskkill", "/pid", str(child.pid), "/t", "/f"],
+                       capture_output=True, timeout=8)
+    else:
+        child.terminate()
+    try:
+        child.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+
+
 @contextmanager
 def running(command, log, ready, *, environment=None):
     with log.open("wb") as output:
@@ -69,13 +85,7 @@ def running(command, log, ready, *, environment=None):
                 raise RuntimeError(log.read_text(encoding="utf-8"))
             yield child
         finally:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
+            stop_process(child)
 
 
 def wait_access(log):
@@ -218,13 +228,7 @@ def test_launch_starts_and_reuses_the_matching_http_pair(tmp_path, monkeypatch, 
         assert len(children) == 1 and children[0].poll() is None
     finally:
         for child in children:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
+            stop_process(child)
 
 
 def test_ssh_connect_shares_web_writes_and_mcp_attachment_bytes(tmp_path, open_ssh):
