@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from veda_store import Store, StoreError
@@ -138,7 +139,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(first["created_version"], 3)
         self.assertTrue(first["created_at"])
         self.assertEqual(store.asset(project["id"], first["id"])[1], content)
-        with sqlite3.connect(store.db_path) as conn:
+        with closing(sqlite3.connect(store.db_path)) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 1)
 
         revised = store.save_record(

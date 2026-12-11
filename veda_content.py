@@ -40,7 +40,10 @@ def load_local_file(path):
     if not file.is_absolute():
         raise StoreError("登记文件需要绝对路径。")
     try:
-        fd = os.open(file, os.O_RDONLY | os.O_NONBLOCK)
+        nonblocking = getattr(os, "O_NONBLOCK", 0)
+        if not nonblocking and not stat.S_ISREG(file.stat().st_mode):
+            raise StoreError("只能登记普通文件。")
+        fd = os.open(file, os.O_RDONLY | nonblocking | getattr(os, "O_BINARY", 0))
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):

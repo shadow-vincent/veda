@@ -1,6 +1,6 @@
 [project]
 name = "veda-local"
-version = "0.5.1"
+version = "0.5.2"
 description = "Local Veda project memory and HTTP MCP service"
 requires-python = ">=3.10"
 readme = "README.md"

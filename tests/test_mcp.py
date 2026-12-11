@@ -147,7 +147,7 @@ class McpStdioSmokeTest(unittest.TestCase):
                 self.assertIn("history", historical.structured_content)
 
                 draft = Path(data_dir) / "审稿.md"
-                fixed = "范围\n先核对本机交接\n验收\n".encode()
+                fixed = "范围\r\n先核对本机交接\r\n验收\r\n".encode()
                 draft.write_bytes(fixed)
                 record = await session.call_tool("veda_save_record", {
                     "project_id": project_id, "expected_version": compact.structured_content["project"]["version"],

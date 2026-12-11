@@ -54,7 +54,7 @@ class LocalAppTests(unittest.TestCase):
                     with client.open(base + "/api/deployment") as response:
                         config = json.load(response)
                     self.assertEqual(config["vault_id"], vault_info(library)["vault_id"])
-                    self.assertIn(str(library), config["stdio"]["codex"])
+                    self.assertIn(json.dumps(str(library), ensure_ascii=False), config["stdio"]["codex"])
                     self.assertIsNone(config["mcp_port"])
                     with client.open(url) as response:
                         first = json.load(response)

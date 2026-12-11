@@ -5,7 +5,9 @@ import base64
 import binascii
 import json
 import mimetypes
+import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -517,6 +519,17 @@ def start(port, open_browser, vault=None):
     local_http = build_opener(ProxyHandler({}))
     available = []
     for candidate in ports:
+        if os.name == "nt":
+            # Winsock can time out a loopback connect before reporting a closed port.
+            with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                try:
+                    probe.bind(("127.0.0.1", candidate))
+                except OSError:
+                    pass
+                else:
+                    available.append(candidate)
+                    continue
         occupant = _probe_port(local_http, candidate)
         if occupant == location:
             return _open_address(candidate, open_browser)

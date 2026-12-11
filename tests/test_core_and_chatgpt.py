@@ -354,11 +354,11 @@ def test_egress_policy_blocks_cloud_by_default_and_allows_local_and_authorized_c
 @pytest.mark.parametrize(
     ("asset_lines", "extra_text", "expected_lines", "clipped_lines", "truncated"),
     [
-        (["同一行"] * 201, "", 200, 0, True),
-        (["甲" * 3001], "", 1, 1, True),
-        (["乙" * 2900] * 10, "补充" * 18_000, 8, 0, True),
-        (None, "已提供完整正文", 0, 0, False),
-        (None, "丙" * MAX_SOURCE_TEXT_CHARS, 0, 0, True),
+        pytest.param(["同一行"] * 201, "", 200, 0, True, id="asset-line-limit"),
+        pytest.param(["甲" * 3001], "", 1, 1, True, id="clipped-asset-line"),
+        pytest.param(["乙" * 2900] * 10, "补充" * 18_000, 8, 0, True, id="asset-with-long-extra-text"),
+        pytest.param(None, "已提供完整正文", 0, 0, False, id="text-only"),
+        pytest.param(None, "丙" * MAX_SOURCE_TEXT_CHARS, 0, 0, True, id="clipped-text-only"),
     ],
 )
 def test_veda_core_reports_only_material_actually_sent(

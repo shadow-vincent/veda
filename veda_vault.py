@@ -20,7 +20,7 @@ MARKER_NAME = "veda-vault.json"
 RELEASE_MARKER = "veda-release.json"
 FORMAT_VERSION = 1
 SCHEMA_VERSION = 4
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.5.2"
 PORTABLE_FILES = (
     "veda.py",
     "veda_app.py",
