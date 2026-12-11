@@ -6,7 +6,7 @@
 
 ## 先完成一次交接
 
-1. 从 [GitHub Releases](https://github.com/shadow-vincent/veda/releases) 下载 `Veda-Mini-*.zip` 和对应的 `.sha256`，将 ZIP 完整解压到一个新的本机目录。电脑需要 Python 3.10 或更新版本，也可以安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)。首次启动可能联网安装依赖。
+1. 从 [v0.5.1 发布页](https://github.com/shadow-vincent/veda/releases/tag/v0.5.1) 下载空白安装包 `Veda-Mini-0.5.1.zip` 和对应的 `.sha256`，将 ZIP 完整解压到一个新的本机目录。电脑需要 Python 3.10 或更新版本，也可以安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)。首次启动可能联网安装依赖。
 2. macOS 打开 **打开 Veda.command**，Windows 打开 **打开 Veda.cmd**，Linux 在解压目录运行 `sh "打开 Veda.sh"`。浏览器会打开本机核查窗。终端入口和排查方法见 [开始使用](开始使用.md)。
 3. 创建一个试用项目，上传一份 Markdown 或 Office 文件。在核查窗点 **完成交接**，选择该文件作为下次续改稿，填写完成事项、待核对问题和下一步。
 4. 在核查窗点 **接入助手**，把生成的 MCP 配置合并进客户端设置。开启一个新会话，让助手找回试用项目的交接、固定文件和待核对问题。用核查窗对照它返回的文件版本和出处。
