@@ -11,6 +11,7 @@ permissions:
 
 env:
   PYTHONUTF8: '1'
+  UV_MANAGED_PYTHON: '1'
   VEDA_EMBED_URL: 'off'
 
 jobs:
