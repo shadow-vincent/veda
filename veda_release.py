@@ -14,6 +14,7 @@ import zipfile
 from contextlib import closing
 from pathlib import Path
 
+from veda_vault import BUILD_DIGEST
 from veda_vault import (
     APP_VERSION,
     DATABASE_NAME,
@@ -257,10 +258,13 @@ def _codex_check(program_root):
 
 
 def _mcp_check(args, local):
-    from veda_hosts import _pair_info, _probe_token
+    from veda_hosts import _http, _pair_info, _probe_token
 
     expected = {key: local[key] for key in ("vault_id", "vault_location", "format_version")}
     try:
+        web, _ = _http(args.port, "/health", "GET", 200)
+        if web.get("app_version") == APP_VERSION and web.get("build_digest") != BUILD_DIGEST:
+            raise OSError("运行代码指纹与本地程序不一致")
         identity, version, projects = _pair_info(
             args.port, args.mcp_port, _probe_token(), expected, expected_version=APP_VERSION, list_projects=True,
         )
@@ -312,7 +316,7 @@ def _doctor(args, program_root):
             checks["mcp"] = {"status": "error", "message": "请先修复发行文件或库检查，再验证 MCP。"}
     ok = all(check["status"] in {"ok", "skipped"} for check in checks.values())
     if args.json:
-        _write_text(_json({"app_version": APP_VERSION, "ok": ok, "checks": checks}))
+        _write_text(_json({"build_digest": BUILD_DIGEST, "app_version": APP_VERSION, "ok": ok, "checks": checks}))
     else:
         labels = {"python": "Python", "release": "发行文件", "vault": "本机库",
                   "codex_config": "Codex 同名配置", "mcp_dependencies": "MCP 依赖", "mcp": "MCP 握手"}

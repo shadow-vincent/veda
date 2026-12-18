@@ -18,10 +18,9 @@ import threading
 import time
 import webbrowser
 from contextlib import contextmanager, suppress
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from veda_app import DEFAULT_PORT as DEFAULT_WEB_PORT, SheetHandler
+from veda_app import DEFAULT_PORT as DEFAULT_WEB_PORT, SheetHandler, VedaWebServer
 from veda_store import Store, StoreError
 from veda_vault import APP_VERSION, resolve_vault, vault_info
 
@@ -98,7 +97,7 @@ class _ManagedSheetHandler(SheetHandler):
         return super()._dispatch(post)
 
 
-class _ManagedWebServer(ThreadingHTTPServer):
+class _ManagedWebServer(VedaWebServer):
     allow_reuse_port = False
 
 

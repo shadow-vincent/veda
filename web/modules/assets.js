@@ -7,7 +7,7 @@ import {
 import {
   $, button, clear, closeModal, emptyList, formConflictNotice, formField,
   formatBytes, inputControl, node, openDrawer, openModal, optionalLabel,
-  showToast, text
+  selectControl, showToast, text
 } from './dom.js';
 
 export function getAssetRefs(asset) {
@@ -91,7 +91,7 @@ export function renderAssets() {
   });
 }
 
-export function openAssetDrawer(id, returnToRecord) {
+export function openAssetDrawer(id, returnToRecord, startLine) {
   const asset = assetById(id);
   if (!asset) return;
   state.conflict = null;
@@ -144,6 +144,7 @@ export function openAssetDrawer(id, returnToRecord) {
   if (returnToRecord) foot.appendChild(button('返回积累详情', 'button', () => actions.openRecordDrawer(returnToRecord.id, returnToRecord.revision)));
   foot.appendChild(button('下载固定版本', 'button button-primary', () => downloadAsset(asset)));
   openDrawer(text(asset.name, '项目资产'), '固定版本', body, foot, { type: 'asset-detail', id: asset.id });
+  if (startLine) loadAssetText(asset, textContainer, startLine);
 }
 
 export async function loadAssetText(asset, container, startLine, query = '') {
@@ -258,6 +259,9 @@ export function openAssetUploadModal() {
   body.appendChild(formField('文件', file, '服务会保存本次上传的固定版本并计算 SHA-256。'));
   const location = inputControl('text', 'assetLocation', '', '例如：原件 / 客户邮件 / 第 3 页');
   body.appendChild(formField('原件位置', location, '填写能帮助下一次工作回到原件的位置。'));
+  body.appendChild(formField('替代哪份旧原件', selectControl('replaceAsset',
+    [{value: '', label: '独立登记，保留其他版本'}, ...assetOptions()], ''),
+    '选择后，使用旧依据的判断和方法将提示复核。'));
   const recordField = node('div', 'form-field');
   recordField.appendChild(optionalLabel('关联口径', '（可多选）'));
   recordField.appendChild(actions.recordCheckboxes('asset_record'));
@@ -292,12 +296,14 @@ async function submitAssetForm(form) {
     const contentBase64 = encodeBase64(await file.arrayBuffer());
     const recordIds = actions.checkedValues(form, 'asset_record_ids');
     const location = form.elements.assetLocation.value.trim();
-    const signature = JSON.stringify({ name: file.name, size: file.size, lastModified: file.lastModified, location, recordIds });
+    const replaces = form.elements.replaceAsset.value;
+    const signature = JSON.stringify({ replaces, name: file.name, size: file.size, lastModified: file.lastModified, location, recordIds });
     const body = {
       ...writeEnvelope(form, 'asset', null, signature),
       name: file.name,
       content_base64: contentBase64,
       record_ids: recordIds,
+      ...(replaces ? {replaces_asset_id: replaces} : {}),
       location
     };
     await request(`/api/projects/${encodeURIComponent(projectId)}/assets`, {

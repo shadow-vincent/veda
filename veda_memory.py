@@ -4,12 +4,13 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import date
+import time
 from unicodedata import normalize
 
 from veda_auth import principal, require_project, require_write, require_writer_type
 from veda_embeddings import nearest
-from veda_store import StoreError
+from veda_evidence import check_fields
+from veda_store import StoreError, business_date
 
 _RECORD_COLUMNS = {
     "memory_type": "TEXT NOT NULL DEFAULT 'judgment' CHECK (memory_type IN ('fact','decision','judgment'))",
@@ -48,6 +49,8 @@ def _evidence(store, conn, project_id, record):
     if asset_id := record["source_asset_id"]:
         asset = store._asset_row(conn, project_id, asset_id)
         evidence["asset"] = store._asset_from_row(asset)
+    if record.get("evidence_stale"):
+        evidence.update(evidence_stale=True, stale_evidence=record["stale_evidence"])
     if event_id := record.get("source_event_id"):
         event = conn.execute(
             "SELECT id,source,source_ref,content_blob_sha256,excerpt FROM capture_events WHERE id=? AND project_id=?",
@@ -57,9 +60,11 @@ def _evidence(store, conn, project_id, record):
     return evidence
 
 
-def search(store, query, project_id=None, *, limit=20):
+def search(store, query, project_id=None, *, limit=20, as_of=None):
     require_writer_type()
+    started = time.perf_counter()
     limit = _safe_limit(limit)
+    day = business_date(as_of)
     query = store._text(query, "query", 2000, allow_empty=False).strip()
     if project_id is not None:
         project_id = store._project_id(project_id)
@@ -76,26 +81,33 @@ def search(store, query, project_id=None, *, limit=20):
         hits = store.search_records_fts(pid, words)
         if hits:
             scored.update({(pid, rid): score for rid, score in hits.items()})
-    lexical = sorted(scored, key=lambda key: (-scored[key], key))[:max(limit * 4, 50)]
-    semantic = nearest(store, query, ids, limit=max(limit * 4, 50))
-    vectors = {(result["project_id"], result["record_id"]): result for result in (semantic or []) }
-    rr_scores = {}
-    for ranking in (lexical, tuple(vectors)):
-        for rank, key in enumerate(ranking, 1):
-            rr_scores[key] = rr_scores.get(key, 0.0) + 1 / (60 + rank)
+    embedding = {}
+    semantic = nearest(store, query, ids, limit=max(limit * 4, 50), diagnostics=embedding)
     results = []
     project_index = {project["id"]: project for project in projects}
     with store._read_transaction() as conn:
-        for (pid, rid), score in sorted(rr_scores.items(), key=lambda pair: (-pair[1], pair[0])):
-            if pid not in project_index:  # Authorization also precedes FTS and nearest().
-                continue
-            record_row = store._current_record_row(conn, pid, rid)
-            if record_row is None:
-                continue
-            record = store._record_from_row(record_row)
-            vector = vectors.get((pid, rid))
-            if (pid, rid) not in scored and (not vector or vector["revision"] != record["revision"]):
-                continue
+        selected = {(pid, record["id"]): record for pid in ids for record in store._business_records(conn, pid, day)}
+        for key, record in selected.items():
+            if record.get("latest_revision"):
+                # The FTS index covers latest edits. Score the operative
+                # revision independently when it differs from the index.
+                scored.pop(key, None)
+                if store._business_text_score(record, words):
+                    scored[key] = 0.0001  # Use the same positive floor as FTS5.
+        lexical = sorted((key for key in scored if key in selected),
+                         key=lambda key: (-scored[key], key))[:max(limit * 4, 50)]
+        vectors = []
+        for vector in semantic or ():
+            key = (vector["project_id"], vector["record_id"])
+            if key in selected and vector["revision"] == selected[key]["revision"]:
+                vectors.append(key)
+        rr_scores = {}
+        for ranking in (lexical, vectors):
+            for rank, key in enumerate(ranking, 1):
+                rr_scores[key] = rr_scores.get(key, 0.0) + 1 / (60 + rank)
+        for key, score in sorted(rr_scores.items(), key=lambda pair: (-pair[1], pair[0])):
+            pid, _ = key
+            record = selected[key]
             results.append({
                 "project": project_index[pid], "record": record,
                 "evidence": _evidence(store, conn, pid, record),
@@ -104,7 +116,13 @@ def search(store, query, project_id=None, *, limit=20):
             })
             if len(results) == limit:
                 break
-    return {"query": query, "mode": "hybrid" if vectors else "fts5", "results": results}
+    if semantic and not vectors:
+        embedding["status"] = "no_eligible_vectors"
+    mode = "hybrid" if vectors else "fts5"
+    return {"query": query, "as_of": day, "mode": mode, "retrieval_mode": mode,
+            "degrade_reason": None if vectors else embedding.get("detail") or embedding.get("status", "unavailable"),
+            "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+            "embedding": embedding, "results": results}
 
 
 def check_conflict(store, project_id, candidate, *, limit=10, as_of=None):
@@ -120,10 +138,7 @@ def check_conflict(store, project_id, candidate, *, limit=10, as_of=None):
     explicit_id = candidate.get("id")
     if explicit_id is not None:
         explicit_id = store._entity_id(explicit_id, "record_id")
-    try:
-        business_day = date.fromisoformat(as_of).isoformat() if as_of is not None else date.today().isoformat()
-    except (TypeError, ValueError) as error:
-        raise StoreError("as_of 需要 YYYY-MM-DD 日期。") from error
+    business_day = business_date(as_of)
     words = _query_terms(" ".join((title, scope)))
     ranked = store.search_records_fts(project_id, words)
     ranked = ranked or {}
@@ -132,17 +147,17 @@ def check_conflict(store, project_id, candidate, *, limit=10, as_of=None):
     with store._read_transaction() as conn:
         if store._project_row(conn, project_id) is None:
             raise StoreError("项目不存在", 404)
-        rows = conn.execute(store._RECORD_SELECT + " WHERE r.project_id=? AND r.is_current=1", (project_id,))
-        for row in rows:
-            record = store._record_from_row(row)
-            if record["kind"] == "rejected" or (record.get("effective_from") or "") > business_day:
+        for record in store._business_records(conn, project_id, business_day):
+            if record["time_status"] not in ("active", "recorded"):
                 continue
             if record["kind"] != "adopted" and record["confirmation"] == "none" and not record.get("disputed_by"):
                 continue
             equal_title = bool(title) and normalize("NFKC", title).casefold() == normalize("NFKC", record["title"]).casefold()
             equal_scope = bool(scope) and normalize("NFKC", scope).casefold() == normalize("NFKC", record["scope"]).casefold()
             strong_match = explicit_id == record["id"] or equal_title or equal_scope
-            if not strong_match and record["id"] not in ranked:
+            lexical_score = (store._business_text_score(record, words) if record.get("latest_revision")
+                             else ranked.get(record["id"], 0))
+            if not strong_match and not lexical_score:
                 continue
             existing_numbers = {re.sub(r"\s+", "", value.casefold()) for value in _NUMERIC.findall(record["body"])}
             if record.get("disputed_by"):
@@ -155,7 +170,7 @@ def check_conflict(store, project_id, candidate, *, limit=10, as_of=None):
                 reason = "同一判断或适用范围的表述发生变化，需核对证据。"
             else:
                 continue
-            conflicts.append((not strong_match, -ranked.get(record["id"], 0), {
+            conflicts.append((not strong_match, -lexical_score, {
                 "record": record, "evidence": _evidence(store, conn, project_id, record), "reason": reason,
                 "conflict_status": "Disputed" if record.get("disputed_by") else "Potential conflict",
             }))
@@ -190,11 +205,13 @@ def _normalize_feedback(store, conn, project_id, feedback):
             if not row["is_current"] or not row["disputed_by"] or resolved != row["disputed_by"]:
                 raise StoreError("要解决的冲突已变化，请重新读取现行修订和反馈。", 409)
         output.append((row, {"record_id": rid, "record_revision": revision, "verdict": verdict,
-                             "note": note, **({"resolves": resolved} if verdict == "resolved" else {})}))
+                             "note": note, **({"resolves": resolved} if verdict == "resolved" else {}),
+                             **check_fields(store, item)}))
     return output
 
 
-def submit_outcome(store, project_id, expected_version, request_id, summary, artifact_refs=None, feedback=None):
+def submit_outcome(store, project_id, expected_version, request_id, summary, artifact_refs=None, feedback=None,
+                   *, verification_check=None, check_result=None):
     require_write()
     project_id = store._project_id(project_id)
     require_project(project_id)
@@ -205,9 +222,10 @@ def submit_outcome(store, project_id, expected_version, request_id, summary, art
     if len(artifact_ids) > 100:
         raise StoreError("artifact_refs 最多 100 个固定原件 ID。")
     feedback = [] if feedback is None else feedback
+    checks = check_fields(store, {"verification_check": verification_check, "check_result": check_result})
     actor_id = principal().actor_id
     key = store._payload_hash({"op": "outcome", "actor_id": actor_id, "expected_version": expected_version,
-                               "summary": summary, "artifact_refs": artifact_ids, "feedback": feedback})
+                               "summary": summary, "artifact_refs": artifact_ids, "feedback": feedback, **checks})
     with store._transaction(write=True) as conn:
         action, value = store._change_setup(conn, project_id, expected_version, request_id, key)
         if action == "replay":
@@ -222,7 +240,7 @@ def submit_outcome(store, project_id, expected_version, request_id, summary, art
         version = store._bump_project(conn, project_id, value["version"])
         outcome_id = uuid.uuid4().hex
         receipt = {"outcome_id": outcome_id, "project_id": project_id, "version": version, "summary": summary,
-                   "actor_id": actor_id, "artifact_refs": artifacts, "feedback": []}
+                   "actor_id": actor_id, "artifact_refs": artifacts, "feedback": [], **checks}
         for row, item in validated:
             previous = row["disputed_by"]
             disputed_by = previous

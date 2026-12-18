@@ -78,8 +78,10 @@ def _normalized(values) -> tuple[float, ...]:
 def _embed(text: str, model: str, *, timeout: float) -> tuple[float, ...]:
     scheme, host, port, path = _endpoint()
     connection_class = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-    connection = connection_class(host, port, timeout=timeout)
+    connection = connection_class(host, port, timeout=min(timeout, 0.75))
     try:
+        connection.connect()
+        connection.sock.settimeout(timeout)
         body = json.dumps({"model": model, "prompt": text}, ensure_ascii=False).encode("utf-8")
         connection.request("POST", path, body=body, headers={"Content-Type": "application/json"})
         with connection.getresponse() as response:
@@ -92,6 +94,8 @@ def _embed(text: str, model: str, *, timeout: float) -> tuple[float, ...]:
         if not isinstance(payload, dict):
             raise ValueError
         return _normalized(payload.get("embedding"))
+    except TimeoutError as error:
+        raise JobError("本机 Ollama 读取或连接超时") from error
     except (OSError, http.client.HTTPException) as error:
         raise JobError("本机 Ollama 向量接口不可达或超时") from error
     except (ValueError, OverflowError) as error:
@@ -163,13 +167,17 @@ def index_record(store, payload) -> int:
     return 0
 
 
-def nearest(store, query: str, allowed_project_ids, *, limit=30) -> list[dict] | None:
+def nearest(store, query: str, allowed_project_ids, *, limit=30, diagnostics=None) -> list[dict] | None:
     """Read only vectors owned by the authorized projects and current records."""
     model = _configured_model()
     if model is None:
+        if diagnostics is not None:
+            diagnostics["status"] = "disabled"
         return None
     projects = tuple(dict.fromkeys(allowed_project_ids))
     if not projects:
+        if diagnostics is not None:
+            diagnostics["status"] = "no_vectors"
         return []
     placeholders = ", ".join("?" for _ in projects)
     with store._read_transaction() as conn:
@@ -181,10 +189,14 @@ def nearest(store, query: str, allowed_project_ids, *, limit=30) -> list[dict] |
             WHERE e.model = ? AND e.project_id IN ({placeholders})
         """, (model, *projects)).fetchall()
     if not rows:
+        if diagnostics is not None:
+            diagnostics["status"] = "no_vectors"
         return []
     try:
-        focus = _embed(query, model, timeout=1.0)
-    except JobError:
+        focus = _embed(query, model, timeout=8.0)
+    except JobError as error:
+        if diagnostics is not None:
+            diagnostics.update(status="unavailable", detail=str(error))
         return None
     results = []
     for row in rows:
@@ -196,5 +208,10 @@ def nearest(store, query: str, allowed_project_ids, *, limit=30) -> list[dict] |
         if math.isfinite(score):
             results.append({"project_id": row["project_id"], "record_id": row["record_id"],
                             "revision": row["revision"], "score": score})
+    compatible = bool(results)
+    # Filter semantic candidates before rank fusion. Lexical matches remain independent.
+    results = [item for item in results if item["score"] >= 0.55]
     results.sort(key=lambda item: (-item["score"], item["project_id"], item["record_id"]))
+    if diagnostics is not None:
+        diagnostics["status"] = "available" if results else ("below_threshold" if compatible else "incompatible_vectors")
     return results[:limit]

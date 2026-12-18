@@ -26,14 +26,14 @@ def store(tmp_path):
 @pytest.fixture
 def source(store):
     project = store.create_project("保密客户甲")
-    evidence = store.save_asset(project["id"], 1, "source-evidence", "保密附件.md", b"private contents", [])
+    evidence = store.save_asset(project["id"], 1, "source-evidence", "保密附件.md", "private contents\n财务原件确认行".encode(), [])
     record = store.save_record(project["id"], evidence["version"], "source-record", {
         "title": "客户业务问题 CJ-A179",
         "body": "客户现场讨论原话",
         "scope": "仅甲方第七部门",
         "kind": "adopted",
         "source_type": "original",
-        "source": "保密附件第九段",
+        "source": "保密附件 L2",
         "quote": "财务原件确认行",
         "confirmation": "original",
         "source_asset_id": evidence["id"],

@@ -230,11 +230,11 @@ def test_task_brief_preserves_fixed_review_location_and_scoped_confirmation(tmp_
     store = Store(tmp_path)
     project = store.create_project("匿名蓝图核查")
     project_id = project["id"]
-    evidence = store.save_asset(project_id, project["version"], "evidence", "书面确认.md", b"first scope only", [])
+    evidence = store.save_asset(project_id, project["version"], "evidence", "书面确认.md", "只确认一期".encode(), [])
     record = store.save_record(project_id, evidence["version"], "decision", {
         "title": "报账核对规则", "scope_decisions": {
             "一期": {"scope": "一期上线范围", "body": "人工核对", "kind": "adopted", "confirmation": "original",
-                   "source_type": "original", "source_asset_id": evidence["id"], "source": "回函第一行",
+                   "source_type": "original", "source_asset_id": evidence["id"], "source": "回函第一行 L1",
                    "quote": "只确认一期", "confirmed_by": "客户代表"},
             "返工": {"scope": "返工费用", "body": "超额待确认", "kind": "open", "revisit": "请财务核对上限"},
         },
@@ -395,3 +395,78 @@ def test_fts5_bm25_ranks_rare_terms_rebuilds_and_isolates_projects(tmp_path, mon
     monkeypatch.setattr(reopened, "search_records_fts", lambda *a, **kw: None)
     fallback = build_task_context(reopened, pid, "余额核销")
     assert fallback["items"][0]["record"]["id"] == rare["id"]
+
+
+def test_budget_coverage_matches_the_returned_brief(tmp_path):
+    store = Store(tmp_path)
+    project = store.create_project("预算验收")
+    pid, version = project["id"], project["version"]
+    for index in range(MAX_ITEMS + 2):
+        decision = store.save_record(pid, version, f"decision-{index}", {
+            "title": f"采购额度 {index}", "kind": "adopted", "body": "按年度采购规则办理。" * 95,
+        })
+        version = decision["version"]
+    for index in range(MAX_SOURCES + 1):
+        asset = store.save_asset(pid, version, f"sheet-{index}", f"采购额度 {index}.md",
+                                 f"采购额度 {index}".encode(), [])
+        version = asset["version"]
+    draft = store.save_asset(pid, version, "fixed", "续改草稿.md", b"pinned version", [])
+    receipt = store.save_handoff(pid, draft["version"], "publish", {
+        "done": "完成现行核对", "next_step": "修改当前稿", "pending_items": ["等待负责人签认"],
+        "assets": [{"role": "continue", "asset_id": draft["id"]}],
+    })
+
+    full = build_task_context(store, pid, "采购额度")
+    assert full["coverage"]["matched_record_count"] == MAX_ITEMS + 2
+    assert full["coverage"]["matching_independent_file_count"] == MAX_SOURCES + 1
+    assert len(full["items"]) == MAX_ITEMS and len(full["sources"]) == MAX_SOURCES
+    assert f"纳入 {MAX_ITEMS} 条" in full["coverage"]["summary"]
+    assert f"列出 {MAX_SOURCES} 份" in full["coverage"]["summary"]
+
+    for max_tokens in (1, 1500, 4000, 8000, 100000):
+        context = build_task_context(store, pid, "采购额度", max_tokens=max_tokens)
+        coverage = context["coverage"]
+        count, sources = len(context["items"]), len(context["sources"])
+        summary = coverage["summary"]
+        budget = context["token_budget"]
+        assert coverage["selected_record_count"] == count
+        assert coverage["omitted_match_count"] == MAX_ITEMS + 2 - count
+        assert coverage["omitted_record_count"] == MAX_ITEMS + 2 - count
+        assert coverage["clipped_field_count"] == count
+        assert coverage["selected_independent_file_count"] == sources
+        assert coverage["omitted_source_count"] == MAX_SOURCES + 1 - sources
+        assert f"纳入 {count} 条" in summary
+        assert f"未纳入 {MAX_ITEMS + 2 - count} 条" in summary
+        assert f"另有 2 条符合选取条件的记录，超出 {MAX_ITEMS} 条上限" in summary
+        if sources:
+            assert f"列出 {sources} 份" in summary
+        else:
+            assert "份与任务关键词匹配的独立文件" not in summary
+        if count < MAX_ITEMS or sources < MAX_SOURCES:
+            assert "篇幅预算删减" in summary
+        assert context["brief"].endswith(summary)
+        assert context["delivery_assets"][0]["id"] == draft["id"]
+        assert context["checkpoint"]["id"] == receipt["checkpoint"]["id"]
+        assert "等待负责人签认" in context["brief"]
+        assert budget["over_budget"] is (budget["estimated_tokens"] > max_tokens)
+        if max_tokens == 1:
+            assert not context["items"] and not context["sources"]
+        if max_tokens == 100000:
+            assert count == MAX_ITEMS and sources == MAX_SOURCES
+            assert not budget["trimmed"]
+
+
+def test_budget_does_not_advertise_removed_title_index(tmp_path):
+    store = Store(tmp_path)
+    project = store.create_project("标题裁剪")
+    store.save_record(project["id"], project["version"], "decision", {"title": "采购额度"})
+    full = build_task_context(store, project["id"], "海洋水温", "meeting")
+    assert full["record_index"]
+    assert "用 record_ids 精查" in full["coverage"]["summary"]
+
+    tight = build_task_context(store, project["id"], "海洋水温", "meeting", max_tokens=1)
+    assert not tight["record_index"]
+    assert tight["coverage"]["omitted_record_index_count"] == 1
+    assert "匹配到 0 条专题记录" in tight["coverage"]["summary"]
+    assert "用 record_ids 精查" not in tight["coverage"]["summary"]
+    assert "篇幅预算删减了 1 条标题" in tight["coverage"]["summary"]

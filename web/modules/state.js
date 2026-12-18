@@ -14,6 +14,7 @@ export const state = {
   projectId: null,
   project: null,
   records: [],
+  businessRecords: [],
   assets: [],
   checkpoint: null,
   handoffs: [],
@@ -167,3 +168,5 @@ export function encodeBase64(arrayBuffer) {
   }
   return btoa(binary);
 }
+
+export const hasGatewayToken = () => Boolean(gatewayToken);

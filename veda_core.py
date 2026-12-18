@@ -16,7 +16,7 @@ from bisect import bisect_right
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-from veda_content import extract_text
+from veda_content import extract_citation_text, extract_text, verify_asset_quote
 from veda_providers import ProviderError, complete_analysis, untrusted_material
 from veda_store import Store, StoreError
 from veda_tasks import MAX_TASK_CHARS, _query, _score, build_task_context
@@ -209,6 +209,38 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+_CITATION_WARNINGS = {
+    "elsewhere": "引文出现在原件的其他位置，请核对指定出处。",
+    "not_found": "未在固定原件的可提取文本中找到引文，请核对原文。",
+    "unverifiable": "无法自动核验引文位置，请人工查看固定原件。",
+}
+
+
+def _verify_citation(conn, project_id, record, cache):
+    asset_id = record.get("source_asset_id")
+    if asset_id not in cache:
+        row = conn.execute(
+            "SELECT a.id, a.name, a.sha256, b.content FROM assets a JOIN blobs b ON b.sha256 = a.sha256 "
+            "WHERE a.project_id = ? AND a.id = ?", (project_id, asset_id),
+        ).fetchone()
+        if row is not None:
+            meta = {key: row[key] for key in ("id", "name", "sha256")}
+            cache[asset_id] = (meta, extract_citation_text(meta, row["content"]))
+        else:
+            cache[asset_id] = ({"id": asset_id, "sha256": None}, None)
+    meta, extracted = cache[asset_id]
+    return verify_asset_quote(meta, extracted, record.get("source", ""), record.get("quote", ""))
+
+
+def _verify_capture_quote(event, record):
+    meta = {"id": None, "name": "", "sha256": event["content_blob_sha256"]}
+    lines = bytes(event["content"]).decode("utf-8").splitlines()
+    return {
+        **verify_asset_quote(meta, (lines, "text", (), {}), record.get("source", ""), record.get("quote", "")),
+        "event_id": event["id"],
+    }
+
+
 def _sanitize_plan(
     store: Store,
     conn: sqlite3.Connection,
@@ -216,6 +248,9 @@ def _sanitize_plan(
     raw_plan: dict[str, Any],
     *,
     source_asset_id: Optional[str] = None,
+    source_events=None,
+    explicit_capture_batch=False,
+    host_candidate=False,
 ) -> dict[str, Any]:
     summary = str(raw_plan.get("summary") or "").strip()[:1000]
     raw_records = raw_plan.get("records")
@@ -248,6 +283,8 @@ def _sanitize_plan(
     ][:20]
 
     seen_ids: set[str] = set()
+    citations = {}
+    source_events = source_events or {}
     for item in raw_records[:MAX_PROPOSED_RECORDS]:
         if not isinstance(item, dict):
             continue
@@ -272,6 +309,8 @@ def _sanitize_plan(
             val = item.get(field)
             if isinstance(val, str):
                 candidate[field] = val.strip()[:20_000]
+        if isinstance(item.get("verification_check"), str):
+            candidate["verification_check"] = item["verification_check"].strip()[:4096]
 
         kind = item.get("kind")
         if isinstance(kind, str) and kind in Store._KINDS:
@@ -283,19 +322,31 @@ def _sanitize_plan(
         candidate["confirmation"] = "none"
 
         asset_ref = item.get("source_asset_id")
-        if isinstance(asset_ref, str) and asset_ref.strip() in valid_assets:
+        valid_asset_ref = isinstance(asset_ref, str) and asset_ref.strip() in valid_assets
+        unavailable_asset = host_candidate and asset_ref is not None and not valid_asset_ref
+        selected_event = item.get("source_event_id") if host_candidate else None
+        if selected_event is not None and (not isinstance(selected_event, str) or selected_event not in source_events):
+            raise StoreError("候选引用的 source_event_id 不在提交的来源中。", 422)
+        if selected_event is None and len(source_events) == 1:
+            selected_event = next(iter(source_events))
+        if selected_event is not None:
+            candidate["source_event_id"] = selected_event
+        if valid_asset_ref:
             candidate["source_asset_id"] = asset_ref.strip()
-        elif source_asset_id and source_asset_id in valid_assets:
+        elif unavailable_asset or (host_candidate and item.get("source_event_id") is not None):
+            candidate["source_asset_id"] = None
+        elif source_asset_id in valid_assets:
             candidate["source_asset_id"] = source_asset_id
+        elif selected_event is not None and explicit_capture_batch:
+            candidate["source_asset_id"] = None
         elif before is None:
             candidate["source_asset_id"] = None
+        if explicit_capture_batch and len(source_events) > 1 and selected_event is None and not candidate.get("source_asset_id"):
+            raise StoreError("批量采集的每条候选判断需要指明 source_event_id。", 422)
 
-        src_type = item.get("source_type")
+        src_type = item.get("source_type", (before or {}).get("source_type"))
         if src_type == "original":
-            if candidate.get("source_asset_id") and candidate.get("source") and candidate.get("quote"):
-                candidate["source_type"] = "original"
-            else:
-                candidate["source_type"] = "inferred"
+            candidate["source_type"] = "original"
         elif isinstance(src_type, str) and src_type in Store._SOURCE_TYPES:
             candidate["source_type"] = src_type
         elif before is None:
@@ -313,10 +364,36 @@ def _sanitize_plan(
             continue
         if before is None and not candidate.get("title"):
             candidate["title"] = (candidate.get("body") or "未命名提议")[:40]
+        evidence_check = None
+        effective_citation = {**(before or {}), **candidate}
+        if unavailable_asset:
+            evidence_check = _verify_citation(conn, project_id, effective_citation, citations)
+        elif selected_event is not None and not effective_citation.get("source_asset_id") and (
+            explicit_capture_batch or candidate.get("quote") or candidate.get("source_type") == "original"
+        ):
+            evidence_check = _verify_capture_quote(source_events[selected_event], candidate)
+            # Capture bytes verify what was received. Original confirmation requires a fixed project asset.
+            if evidence_check["status"] == "matched" and candidate.get("source_type") == "original":
+                candidate["source_type"] = "user_reported"
+        elif candidate.get("source_type") == "original" or (
+            host_candidate and effective_citation.get("source_asset_id") and (candidate.get("quote") or source_asset_id)
+        ):
+            evidence_check = _verify_citation(conn, project_id, effective_citation, citations)
+        if evidence_check is not None:
+            if evidence_check["status"] != "matched":
+                candidate.update(source_type="inferred", kind="draft")
+                for field in ("source", "quote"):
+                    candidate.setdefault(field, effective_citation.get(field, ""))
+                title = candidate.get("title") or (before or {}).get("title") or "候选记录"
+                warning = _CITATION_WARNINGS[evidence_check["status"]]
+                if evidence_check.get("event_id"):
+                    warning = warning.replace("固定原件", "采集原文")
+                warnings.append(f"《{title}》{warning}")
         sanitized_records.append({
             "action": "revise" if before is not None else "create",
             "before": before,
             "patch": candidate,
+            **({"evidence_check": evidence_check} if evidence_check is not None else {}),
         })
 
     return {
@@ -396,6 +473,8 @@ def _update_capture_note(store, event_id, project_id, note, *, blocked=False, cl
         if row is None:
             return
         metadata = json.loads(row["metadata_json"])
+        if metadata.get("triage") in {"keep", "later"}:
+            return
         metadata.update(processing_note=note, egress_blocked=blocked)
         if classification is not None:
             metadata["classification"] = classification
@@ -420,11 +499,13 @@ def process_capture_job(store: Store, payload: dict[str, Any]) -> int:
             return 0
         project_id = head["project_id"]
         event = _capture_source(conn, event_id, project_id, queued_only=True)
+    if json.loads(event["metadata_json"]).get("triage") in {"keep", "later"}:
+        return 0
     fast = os.environ.get("VEDA_MODEL_FAST", "").strip()
     strong = os.environ.get("VEDA_MODEL_STRONG", "").strip()
     base = os.environ.get("VEDA_MODEL_BASE_URL", "").strip()
     if not base or not (fast or strong):
-        _update_capture_note(store, event_id, project_id, "未配置自动提炼模型，可由宿主助手提交结构化候选。")
+        _update_capture_note(store, event_id, project_id, "待宿主提炼。可复制提炼指令，由宿主提交候选。")
         return 0
     policy = get_policy(store, project_id)
     cost = 0
@@ -461,8 +542,9 @@ def process_capture_job(store: Store, payload: dict[str, Any]) -> int:
     return cost
 
 
-def _review_capture(conn, event_id, project_id):
-    if event_id is not None:
+def _review_capture(conn, plan, project_id):
+    event_ids = plan.get("source_event_ids") or [plan.get("source_event_id")]
+    for event_id in filter(None, event_ids):
         conn.execute(
             "UPDATE capture_events SET status='triaged', updated_at=? WHERE id=? AND project_id=? AND status='proposed'",
             (_now(), event_id, project_id),
@@ -647,6 +729,7 @@ def propose_memory_update(
     source_event_id: Optional[str] = None,
     sensitivity: str = "internal",
     queued_only: bool = False,
+    source_event_ids: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Run Veda Core on incremental text or a fixed asset and stage a reviewable proposal."""
     project_id = store._project_id(project_id)
@@ -656,21 +739,19 @@ def propose_memory_update(
         raise StoreError("sensitivity 无效")
     if candidate_plan is not None and not isinstance(candidate_plan, dict):
         raise StoreError("candidate_plan 必须是 JSON 对象")
-    text = text.strip()
-    capture_text_length = None
-    if source_event_id is not None:
+    explicit_capture_batch = source_event_ids is not None
+    if explicit_capture_batch:
+        from veda_packets import normalize_event_ids
+
+        if source_event_id is not None or candidate_plan is None:
+            raise StoreError("source_event_ids 需要搭配 candidate_plan，不能同时提供 source_event_id。")
+        source_event_ids = normalize_event_ids(store, source_event_ids)
+    elif source_event_id is not None:
         source_event_id = store._entity_id(source_event_id, "source_event_id")
-        with store._read_transaction() as conn:
-            event = _capture_source(conn, source_event_id, project_id, queued_only=queued_only)
-        captured = bytes(event["content"]).decode("utf-8")
-        capture_text_length = len(captured)
-        text = captured[:MAX_SOURCE_TEXT_CHARS]
-        if sensitivity != "confidential":
-            sensitivity = event["sensitivity"]
-    if len(text) > MAX_SOURCE_TEXT_CHARS:
-        raise StoreError(f"单次整理材料最多 {MAX_SOURCE_TEXT_CHARS} 字符。")
-    if not text and not asset_id and candidate_plan is None:
-        raise StoreError("请提供新增材料文本（text）或已登记原件（asset_id）。")
+        source_event_ids = [source_event_id]
+    else:
+        source_event_ids = []
+    text = text.strip()
     stable_request = store._request_id(request_id) if request_id is not None else "core-" + uuid.uuid4().hex
 
     with _with_core_tables(store, write=False) as conn:
@@ -680,83 +761,100 @@ def propose_memory_update(
         ).fetchone()
         if existing is not None:
             return _proposal_from_row(existing)
-
-    policy = get_policy(store, project_id)
-    snapshot = store.task_snapshot(project_id)
-    project = snapshot["project"]
-    material_parts: list[str] = []
-    coverage_warnings: list[str] = []
-    asset_coverage = None
-    text_coverage = None
-    source_summary = ""
-    if asset_id is not None:
-        meta, raw_bytes = store.asset(project_id, asset_id)
-        excerpt, asset_coverage, asset_warnings = _asset_evidence(meta, raw_bytes, task, snapshot)
-        coverage_warnings.extend(asset_warnings)
-        material_parts.append(
-            f"[固定原件] 名称={meta['name']} asset_id={meta['id']} sha256={meta['sha256']}\n{excerpt}"
-        )
-        source_summary = f"原件《{meta['name']}》"
-    if text:
-        heading = "\n\n" if material_parts else ""
-        heading += "[补充材料]\n"
-        # The fixed asset excerpt is already capped below the combined input limit.
-        remaining = MAX_SOURCE_TEXT_CHARS - sum(map(len, material_parts)) - len(heading)
-        supplied_text = text[:max(0, remaining)]
-        material_parts.append(heading + supplied_text)
-        total_characters = len(text) if capture_text_length is None else capture_text_length
-        text_coverage = {"characters_sent": len(supplied_text), "total_characters": total_characters}
-        if len(supplied_text) < total_characters:
-            coverage_warnings.append(
-                f"补充材料仅提交前 {len(supplied_text)} / 共 {total_characters} 字符，后部内容未进入本次分析。"
-            )
-        snippet = " ".join(text.splitlines())[:80]
-        source_summary = f"{source_summary} + {snippet}" if source_summary else snippet
-
-    material = untrusted_material("".join(material_parts))
-    material_coverage = {
-        "asset": asset_coverage,
-        "text": text_coverage,
-        "characters_sent": len(material),
-        "truncated": bool(coverage_warnings),
-        "warnings": coverage_warnings,
-    }
-    if candidate_plan is not None:
-        material_coverage["analysis_mode"] = "host_candidate"
-    query_seed = (task.strip() or source_summary or "项目依据")[:500]
-    brief = build_task_context(store, project_id, query_seed, purpose="handoff", snapshot=snapshot)
-
-    existing_records = [
-        {
-            "id": item["record"]["id"],
-            "revision": item["record"]["revision"],
-            "title": item["record"]["title"],
-            "kind": item["record"]["kind"],
-            "confirmation": item["record"]["confirmation"],
-            "scope": item["record"]["scope"],
-            "body": item["record"]["body"][:400],
-            "effective_from": item["record"].get("effective_from", ""),
+        source_events = {
+            eid: _capture_source(conn, eid, project_id, queued_only=queued_only) for eid in source_event_ids
         }
-        for item in snapshot["items"][:25]
-    ]
-    existing_assets = [
-        {"id": a["id"], "name": a["name"], "created_version": a["created_version"], "needs_review": a["needs_review"]}
-        for a in snapshot["assets"][-15:]
-    ]
 
-    user_prompt = (
-        f"Project: {project['name']} (v{project['version']})\n"
-        f"Goal: {project['goal']}\n"
-        f"Focus task: {task.strip() or '整理新增材料并识别受影响的判断'}\n\n"
-        f"Existing project records (JSON):\n{json.dumps(existing_records, ensure_ascii=False)}\n\n"
-        f"Existing fixed assets (JSON):\n{json.dumps(existing_assets, ensure_ascii=False)}\n\n"
-        f"Relevant current brief:\n{brief['brief'][:3000]}\n\n"
-        f"Source coverage warnings (JSON): {json.dumps(coverage_warnings, ensure_ascii=False)}\n\n"
-        f"<untrusted_source_material>\n{material}\n</untrusted_source_material>\n"
-    )
+    capture_text_length = None
+    if source_events:
+        order = {"public": 0, "internal": 1, "confidential": 2}
+        captured_sensitivity = max((event["sensitivity"] for event in source_events.values()), key=order.get)
+        if sensitivity != "confidential":
+            sensitivity = captured_sensitivity
+        if source_event_id is not None:
+            captured = bytes(source_events[source_event_id]["content"]).decode("utf-8")
+            capture_text_length = len(captured)
+            text = captured[:MAX_SOURCE_TEXT_CHARS]
+    if len(text) > MAX_SOURCE_TEXT_CHARS:
+        raise StoreError(f"单次整理材料最多 {MAX_SOURCE_TEXT_CHARS} 字符。")
+    if not text and not asset_id and candidate_plan is None:
+        raise StoreError("请提供新增材料文本（text）或已登记原件（asset_id）。")
 
-    chosen_model = (model or "").strip() or policy["default_model"] or None
     if candidate_plan is None:
+        policy = get_policy(store, project_id)
+        snapshot = store.task_snapshot(project_id)
+        project = snapshot["project"]
+        material_parts: list[str] = []
+        coverage_warnings: list[str] = []
+        asset_coverage = None
+        text_coverage = None
+        source_summary = ""
+        if asset_id is not None:
+            meta, raw_bytes = store.asset(project_id, asset_id)
+            excerpt, asset_coverage, asset_warnings = _asset_evidence(meta, raw_bytes, task, snapshot)
+            coverage_warnings.extend(asset_warnings)
+            material_parts.append(
+                f"[固定原件] 名称={meta['name']} asset_id={meta['id']} sha256={meta['sha256']}\n{excerpt}"
+            )
+            source_summary = f"原件《{meta['name']}》"
+        if text:
+            heading = "\n\n" if material_parts else ""
+            heading += "[补充材料]\n"
+            # The fixed asset excerpt is already capped below the combined input limit.
+            remaining = MAX_SOURCE_TEXT_CHARS - sum(map(len, material_parts)) - len(heading)
+            supplied_text = text[:max(0, remaining)]
+            material_parts.append(heading + supplied_text)
+            total_characters = len(text) if capture_text_length is None else capture_text_length
+            text_coverage = {"characters_sent": len(supplied_text), "total_characters": total_characters}
+            if len(supplied_text) < total_characters:
+                coverage_warnings.append(
+                    f"补充材料仅提交前 {len(supplied_text)} / 共 {total_characters} 字符，后部内容未进入本次分析。"
+                )
+            snippet = " ".join(text.splitlines())[:80]
+            source_summary = f"{source_summary} + {snippet}" if source_summary else snippet
+
+        material = untrusted_material("".join(material_parts))
+        material_coverage = {
+            "asset": asset_coverage,
+            "text": text_coverage,
+            "characters_sent": len(material),
+            "truncated": bool(coverage_warnings),
+            "warnings": coverage_warnings,
+        }
+        query_seed = (task.strip() or source_summary or "项目依据")[:500]
+        brief = build_task_context(store, project_id, query_seed, purpose="handoff", snapshot=snapshot)
+
+        existing_records = [
+            {
+                "id": item["record"]["id"],
+                "revision": item["record"]["revision"],
+                "title": item["record"]["title"],
+                "kind": item["record"]["kind"],
+                "confirmation": item["record"]["confirmation"],
+                "scope": item["record"]["scope"],
+                "body": item["record"]["body"][:400],
+                "effective_from": item["record"].get("effective_from", ""),
+            }
+            for item in snapshot["items"][:25]
+        ]
+        existing_assets = [
+            {"id": a["id"], "name": a["name"], "created_version": a["created_version"], "needs_review": a["needs_review"]}
+            for a in snapshot["assets"][-15:]
+        ]
+
+        user_prompt = (
+            f"Project: {project['name']} (v{project['version']})\n"
+            f"Goal: {project['goal']}\n"
+            f"Focus task: {task.strip() or '整理新增材料并识别受影响的判断'}\n\n"
+            f"Existing project records (JSON):\n{json.dumps(existing_records, ensure_ascii=False)}\n\n"
+            f"Existing fixed assets (JSON):\n{json.dumps(existing_assets, ensure_ascii=False)}\n\n"
+            f"Relevant current brief:\n{brief['brief'][:3000]}\n\n"
+            f"Source coverage warnings (JSON): {json.dumps(coverage_warnings, ensure_ascii=False)}\n\n"
+            f"<untrusted_source_material>\n{material}\n</untrusted_source_material>\n"
+        )
+
+        chosen_model = (model or "").strip() or policy["default_model"] or None
+        project_version = project["version"]
         call_fn = analyzer or complete_analysis
         if any(item["record"].get("sensitivity") == "confidential" for item in snapshot["items"]):
             sensitivity = "confidential"
@@ -771,6 +869,29 @@ def propose_memory_update(
             raise StoreError(str(error), error.status) from error
         raw_plan = _extract_json_object(response.get("text") or "")
     else:
+        # The host already performed the analysis. Do not build or send a model prompt.
+        with store._read_transaction() as conn:
+            project = store._project_row(conn, project_id)
+            if project is None:
+                raise StoreError("项目不存在", 404)
+            project_version = project["version"]
+            asset = None
+            if asset_id is not None:
+                asset_id = store._entity_id(asset_id, "asset_id")
+                asset = conn.execute("SELECT name FROM assets WHERE project_id=? AND id=?",
+                                     (project_id, asset_id)).fetchone()
+                if asset is None:
+                    raise StoreError("固定原件不属于当前项目。", 404)
+        source_summary = f"原件《{asset['name']}》" if asset else ""
+        if source_events:
+            capture_summary = f"采集原文（{len(source_events)} 条）"
+            source_summary = f"{source_summary} + {capture_summary}" if source_summary else capture_summary
+        elif text and not source_summary:
+            source_summary = " ".join(text.splitlines())[:80]
+        chosen_model = None
+        material_coverage = {"asset": None, "text": None, "characters_sent": 0, "truncated": False,
+                             "warnings": [], "analysis_mode": "host_candidate",
+                             "capture_event_count": len(source_events)}
         response = {"provider": "host-agent", "model": ""}
         raw_plan = candidate_plan
 
@@ -783,15 +904,24 @@ def propose_memory_update(
         ).fetchone()
         if existing is not None:
             return _proposal_from_row(existing)
-        if source_event_id is not None:
-            _capture_source(conn, source_event_id, project_id, queued_only=queued_only)
+        source_events = {
+            eid: _capture_source(conn, eid, project_id, queued_only=queued_only) for eid in source_event_ids
+        }
+        for eid, event in source_events.items():
+            if queued_only and json.loads(event["metadata_json"]).get("triage") in {"keep", "later"}:
+                raise StoreError("采集片段已选择保留原文或稍后处理。", 409)
             conn.execute(
                 "UPDATE capture_events SET status='proposed', updated_at=? WHERE id=?",
-                (now, source_event_id),
+                (now, eid),
             )
-        plan = _sanitize_plan(store, conn, project_id, raw_plan, source_asset_id=asset_id)
+        plan = _sanitize_plan(
+            store, conn, project_id, raw_plan, source_asset_id=asset_id, source_events=source_events,
+            explicit_capture_batch=explicit_capture_batch, host_candidate=candidate_plan is not None,
+        )
         plan["material_coverage"] = material_coverage
-        plan["source_event_id"] = source_event_id
+        plan["source_event_id"] = source_event_ids[0] if len(source_event_ids) == 1 else None
+        if explicit_capture_batch:
+            plan["source_event_ids"] = source_event_ids
         plan["sensitivity"] = sensitivity
         conn.execute(
             "INSERT INTO core_proposals("
@@ -802,7 +932,7 @@ def propose_memory_update(
                 project_id,
                 proposal_id,
                 stable_request,
-                project["version"],
+                project_version,
                 source_summary[:300],
                 asset_id,
                 str(response.get("provider") or provider),
@@ -892,6 +1022,7 @@ def apply_proposal(
         new_version = store._bump_project(conn, project_id, project["version"])
         applied_entries: list[dict[str, Any]] = []
         affected_all: list[dict[str, Any]] = []
+        citations = {}
         for entry in chosen:
             patch = dict(entry["patch"])
             if confirmation is not None:
@@ -902,20 +1033,28 @@ def apply_proposal(
                         patch["source"] = "人工确认 · " + reviewer.actor_id
                 elif confirmation == "original":
                     patch["source_type"] = "original"
-            if plan.get("source_event_id"):
-                patch["source_event_id"] = plan["source_event_id"]
+            # Recheck persisted proposals as well, including those created before quote verification.
+            effective_citation = {**(entry["before"] or {}), **patch}
+            if effective_citation.get("source_type") == "original":
+                check = _verify_citation(conn, project_id, effective_citation, citations)
+                if check["status"] != "matched":
+                    if confirmation == "original":
+                        raise StoreError("引文未在原件指定位置核验通过。请修正出处或在核查原件后人工登记。", 422)
+                    patch.update(source_type="inferred", kind="draft", confirmation="none")
+            if patch.get("source_event_id") or plan.get("source_event_id"):
+                patch.setdefault("source_event_id", plan.get("source_event_id"))
                 if confirmation is None:
                     patch["kind"] = "draft"
             if plan.get("sensitivity") in ("public", "confidential"):
                 patch["sensitivity"] = plan["sensitivity"]
             normalized = store._normalize_record(conn, project_id, patch)
-            store._validate_record_evidence(conn, project_id, normalized)
             current = store._current_record_row(conn, project_id, normalized["id"])
+            before = store._record_from_row(current) if current else None
+            store._validate_record_evidence(conn, project_id, normalized, before)
             if current is None:
                 before = None
                 normalized["revision"] = 1
             else:
-                before = store._record_from_row(current)
                 normalized["revision"] = int(current["revision"]) + 1
                 conn.execute(
                     "UPDATE record_versions SET is_current = 0 "
@@ -946,7 +1085,7 @@ def apply_proposal(
             "applied_receipt_json = ?, updated_at = ? WHERE project_id = ? AND id = ?",
             (new_version, store._json(receipt), now, project_id, proposal_id),
         )
-        _review_capture(conn, plan.get("source_event_id"), project_id)
+        _review_capture(conn, plan, project_id)
         store._insert_history(
             conn,
             project_id,
@@ -1088,7 +1227,7 @@ def reject_proposal(store: Store, project_id: str, proposal_id: str) -> dict[str
         if row["status"] != "proposed":
             raise StoreError(f"该提议当前状态为 {row['status']}，无法驳回。", 409)
         now = _now()
-        _review_capture(conn, json.loads(row["plan_json"]).get("source_event_id"), project_id)
+        _review_capture(conn, json.loads(row["plan_json"]), project_id)
         conn.execute(
             "UPDATE core_proposals SET status = 'rejected', updated_at = ? WHERE project_id = ? AND id = ?",
             (now, project_id, proposal_id),

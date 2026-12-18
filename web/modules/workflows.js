@@ -9,7 +9,7 @@ import {
   $, button, clear, closeModal, collapsible, copyTaskText, detailBlock,
   emptyList, enumChoices, formField, formatBytes, handoffStates,
   historyDiff, historyFieldLabels, historyValue, inputControl,
-  knowledgeDialog, locationLabels, node, openDrawer, openModal,
+  knowledgeDialog, locationLabels, node, openDrawer, openModal, quoteCheckLabels,
   recordKindLabel, reviewLabels, roleOptions, searchTerms, selectControl,
   showToast, taskPurposes, text, textareaControl
 } from './dom.js';
@@ -18,16 +18,15 @@ import {
 } from './assets.js';
 import {
   checkedValues, openRecordDrawer, recordById, recordCheckboxes,
-  recordMatches, recordNeedsAttention, recordReference
+  recordMatches, recordReference
 } from './records.js';
 
 const taskRecordLimit = 6;
 const assetLocation = (link) => [locationLabels[link.location.kind], link.location.value].filter(Boolean).join(' · ');
 
-export function renderProjectHealth() {
+export function renderProjectHealth(pendingRecords) {
   const container = clear($('projectHealth'));
   if (!container || !state.project) return;
-  const pendingRecords = state.records.filter(recordNeedsAttention).length;
   const reviewAssets = state.assets.filter((asset) => asset.needs_review).length;
   const staleMethods = Array.from(state.knowledge.values()).filter((entry) => entry.method && !entry.method_current).length;
   const incompleteHandoff = state.handoffs.find((item) => item.status !== 'published');
@@ -35,6 +34,8 @@ export function renderProjectHealth() {
   if (pendingRecords) {
     pills.push(button(`待确认 ${pendingRecords} 条`, 'health-pill is-warn', () => openTaskContext([], 'pending', true)));
   }
+  const stale = new Map([...state.records, ...state.businessRecords].filter(r => r.evidence_stale).map(r => [r.id,r]));
+  if (stale.size) pills.push(button('依据更新 ' + stale.size + ' 条', 'health-pill is-warn', () => openReviewBoard()));
   if (reviewAssets) {
     pills.push(button(`原件待复核 ${reviewAssets} 份`, 'health-pill is-warn', () => openReviewBoard()));
   }
@@ -758,6 +759,10 @@ export async function openReviewBoard(filters = {}) {
     const result = await request(projectPath(projectId) + '/delivery-reviews?' + qs);
     if (state.drawer !== desc || state.projectId !== projectId) return;
     clear(body);
+    body.append(button('列全待确认与未复核事项 →', 'link-button', () => openTaskContext([], 'pending', true)));
+    for (const record of new Map([...state.records, ...state.businessRecords].filter(r => r.evidence_stale).map(r => [r.id, r])).values()) {
+      body.append(button('依据已更新 · ' + record.title, 'link-button', () => openRecordDrawer(record.id, record.revision)));
+    }
     const historical = collapsible('已由具体位置接替的文件级记录');
     let historicalCount = 0;
     for (const link of result.impacts) {
@@ -767,7 +772,11 @@ export async function openReviewBoard(filters = {}) {
       card.appendChild(node('p', null, (record?.title || link.record_id) + (link.scope_key ? ' · ' + link.scope_key : '')));
       card.appendChild(node('p', 'review-meta', reviewLabels[link.status] + ' · 登记于判断修订 ' + link.record_revision +
         ' · 应核对修订 ' + link.required_revision + ' · 原件 ' + link.asset_sha256.slice(0, 12)));
+      if (link.evidence_stale) card.append(node('p', 'form-error', '依据原件已更新，待复核'));
       if (link.latest_review) {
+        for (const value of [link.latest_review.verification_check, link.latest_review.check_result]) {
+          if (value) card.append(node('p', 'review-meta', value));
+        }
         card.append(node('p', null, link.latest_review.conclusion), reviewSource(link.latest_review));
       }
       if (link.review_history?.length) {
@@ -838,10 +847,13 @@ export function openReviewResult(link, version) {
   const conclusion = textareaControl('review_conclusion', '', '核对了什么，发现了什么');
   const reviewer = inputControl('text', 'review_reviewer', '', '实际核查人或助手');
   [spot, conclusion, reviewer].forEach((c) => { c.required = true; });
-  ui.fields.append(formField('核查结果', result), formField('核查所据固定原件', evidence),
+  const check = inputControl('text', 'review_check', link.verification_check || recordById(link.record_id)?.verification_check, '如何证伪或验证？');
+  const observed = inputControl('text', 'review_observed', '', '实际观察');
+  ui.fields.append(formField('验证检查', check), formField('检查结果', observed), formField('核查结果', result), formField('核查所据固定原件', evidence),
     formField('证据位置', spot), formField('核查结论', conclusion), formField('复核人', reviewer));
   workflowWrite(ui, version, 'delivery-reviews', () => ({
     review: {
+      verification_check: check.value.trim(), check_result: observed.value.trim(),
       impact_id: link.id, record_revision: link.required_revision, result: result.value,
       evidence_asset_id: evidence.value, evidence_location: spot.value.trim(),
       conclusion: conclusion.value.trim(), reviewer: reviewer.value.trim()
@@ -966,6 +978,14 @@ function coreProposalCard(proposal, projectId, refresh) {
       if (patch.body) item.appendChild(node('p', 'core-diff-new', `新：${patch.body}`));
       if (patch.source) item.appendChild(node('p', 'detail-note', `出处：${patch.source}`));
       if (patch.quote) item.appendChild(node('p', 'quote', patch.quote));
+      if (entry.evidence_check) {
+        const check = entry.evidence_check;
+        item.appendChild(node('p', 'detail-note', quoteCheckLabels[check.status]));
+        if (check.asset_id) {
+          item.appendChild(button('查看固定原件', 'link-button',
+            () => openAssetDrawer(check.asset_id, null, check.matched_lines?.[0])));
+        }
+      }
       list.appendChild(item);
     });
     card.appendChild(list);

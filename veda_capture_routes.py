@@ -26,6 +26,15 @@ def _body_content(body):
 
 
 def dispatch_capture(handler, parts, url, store, post):
+    if parts == ["api", "prepare-packet"] and post:
+        from veda_packets import prepare_packet
+
+        body = handler._body()
+        handler._json(prepare_packet(
+            store, project_id=body.get("project_id"), event_ids=body.get("event_ids"), asset_id=body.get("asset_id"),
+            offset=body.get("offset", 0), limit=body.get("limit", 60),
+        ))
+        return True
     if parts[:2] == ["api", "capture"]:
         if not post or len(parts) != 2:
             return False
@@ -50,7 +59,12 @@ def dispatch_capture(handler, parts, url, store, post):
             return True
         if post and len(parts) == 4:
             if parts[3] == "assign":
-                handler._json(assign_event(store, parts[2], handler._body().get("project_id")))
+                body = handler._body()
+                handler._json(assign_event(store, parts[2], body.get("project_id"), prepare=body.get("prepare") is True))
+                return True
+            if parts[3] == "triage":
+                from veda_capture import triage_event
+                handler._json(triage_event(store, parts[2], handler._body().get("triage")))
                 return True
             if parts[3] == "archive":
                 handler._json(archive_event(store, parts[2]))
@@ -65,11 +79,20 @@ def dispatch_capture(handler, parts, url, store, post):
             body = handler._body()
             args = {"project_id": body.get("project_id"), "title_filter": body.get("title_filter", ""),
                     "offset": body.get("offset", 0), "limit": body.get("limit", 50),
-                    "sensitivity": body.get("sensitivity", "internal")}
-            content = _body_content(body)
-            if operation == "preview":
-                handler._json(import_preview(store, content, body.get("filename"), **args))
+                    "sensitivity": body.get("sensitivity", "internal"), "markdown_kind": body.get("markdown_kind", "auto")}
+            filename = body.get("filename")
+            if "files" in body:
+                files = body["files"]
+                if ("content_base64" in body or not isinstance(files, list) or not 1 <= len(files) <= 100
+                        or any(not isinstance(file, dict) for file in files)):
+                    raise StoreError("请选择单个文件或 1 至 100 个 Markdown 文件。")
+                content = [(file.get("filename"), _body_content(file)) for file in files]
+                filename = "Markdown 批次"
             else:
-                handler._json(import_commit(store, content, body.get("filename"), batch_id=body.get("batch_id"), **args))
+                content = _body_content(body)
+            if operation == "preview":
+                handler._json(import_preview(store, content, filename, **args))
+            else:
+                handler._json(import_commit(store, content, filename, batch_id=body.get("batch_id"), **args))
             return True
     return False

@@ -69,7 +69,7 @@ def test_local_revision_preserves_independent_checks_and_pins_new_version(case):
         "scope_decisions": {"invoice": {
             "scope": "一期发票场景", "body": "一期由财务手工处理", "kind": "adopted",
             "confirmation": "original", "source_type": "original", "source_asset_id": evidence["id"],
-            "source": "原件第一段", "quote": "一期发票场景由财务手工处理。", "confirmed_by": "财务负责人",
+            "source": "L1", "quote": "一期发票场景由财务手工处理。", "confirmed_by": "财务负责人",
             "reason": "接受已核实意见", "alternative": "二期考虑自动化", "counterevidence": "二期未确认",
         }},
     })
@@ -132,7 +132,7 @@ def test_confirmation_changes_require_a_current_claim_and_fixed_project_evidence
         })
     accepted = store.save_record(project_id, scene["version"], "accepted", {
         "id": original["id"], "confirmation": "original", "source_type": "original",
-        "source_asset_id": evidence["id"], "source": "首段", "quote": "只限一期",
+        "source_asset_id": evidence["id"], "source": "L1", "quote": "一期发票场景由财务手工处理。",
     })
 
     before = store.context(project_id, include_history=False)["records"][0]

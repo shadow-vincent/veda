@@ -39,13 +39,15 @@ def test_conflict_outcome_and_scoped_rrf(tmp_path, monkeypatch):
         assert submit_outcome(store, pid, asset["version"], "test-outcome", "查到差异", [asset["id"]], contradiction) == outcome
         assert [event["actor_id"] for event in store.context(pid)["history"] if event["type"] == "task_outcome_submitted"] == ["runner"]
 
-        def scoped_neighbors(store, query, allowed, *, limit):
+        def scoped_neighbors(store, query, allowed, *, limit, diagnostics):
             assert allowed == [pid]
+            diagnostics["status"] = "available"
             return [{"project_id": pid, "record_id": rid, "revision": revision, "score": .8}]
 
         monkeypatch.setattr(veda_memory, "nearest", scoped_neighbors)
         hits = search(store, "审批阈值")
         assert hits["mode"] == "hybrid"
+        assert hits["embedding"]["status"] == "available"
         assert [(hit["project"]["id"], hit["conflict_status"]) for hit in hits["results"]] == [(pid, "Disputed")]
         assert hits["results"][0]["record"]["outcome_refs"][0]["actor_id"] == "runner"
         resolution = [{**contradiction[0], "verdict": "resolved", "resolves": outcome["outcome_id"]}]

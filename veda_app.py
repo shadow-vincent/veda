@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from veda_auth import (
-    AuthError, auth_policy, authenticate, create_token, list_tokens, require_admin,
+    AuthError, auth_policy, authenticate, create_token, list_tokens, principal, require_admin,
     require_project, require_unrestricted, require_write, require_writer_type, revoke_token, use_principal,
 )
 from veda_content import MAX_FILE_BYTES, read_page
@@ -38,6 +38,7 @@ from veda_core import (
 from veda_providers import ChatGPTAuth, ProviderError, list_available_models
 from veda_store import Store, StoreError
 from veda_tasks import build_task_context
+from veda_vault import BUILD_DIGEST
 from veda_vault import APP_VERSION, DATABASE_NAME, MARKER_NAME, PORTABLE_FILES, backup_database, resolve_vault, vault_location_key
 from veda_workflow import export_handoff_markdown
 
@@ -47,6 +48,11 @@ DEFAULT_PORT = 8765
 # Port 8767 is the default Streamable HTTP MCP endpoint.
 DEFAULT_PORTS = (DEFAULT_PORT, 8766, *range(8768, 8781))
 _OTHER_SERVICE = object()
+
+
+class VedaWebServer(ThreadingHTTPServer):
+    # Chrome requests the stylesheet and native module graph in parallel.
+    request_queue_size = 32
 
 
 class SheetHandler(BaseHTTPRequestHandler):
@@ -61,7 +67,7 @@ class SheetHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
         if filename is not None:
             self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename, safe=""))
@@ -87,6 +93,48 @@ class SheetHandler(BaseHTTPRequestHandler):
                 self._response_headers(200, package.stat().st_size, "application/zip", "Veda-project-" + project + ".zip")
                 shutil.copyfileobj(stream, self.wfile, length=1024 * 1024)
 
+    def _context_pack(self, store, project, url, post):
+        from veda_export import export_context_pack
+
+        options = {key: values[-1] for key, values in parse_qs(url.query, keep_blank_values=True).items()}
+        for key in ("include_profile", "include_foundations", "include_return_contract", "include_excerpts"):
+            if key in options:
+                if options[key] not in ("true", "false", "1", "0"):
+                    raise StoreError(f"{key} 应为 true 或 false。")
+                options[key] = options[key] in ("true", "1")
+        if "max_chars" in options:
+            try:
+                options["max_chars"] = int(options["max_chars"])
+            except ValueError as error:
+                raise StoreError("字符上限应为整数。") from error
+        if post:
+            options.update(self._body())
+        file_format = options.pop("format", None)
+        download = options.pop("download", file_format)
+        if download not in (None, "md", "zip", "json") or (file_format and file_format != download):
+            raise StoreError("下载格式应为 md、zip 或 json。")
+        if options.keys() - {"mode", "as_of", "topic", "include_profile", "include_foundations",
+                             "include_return_contract", "max_chars", "include_excerpts"}:
+            raise StoreError("包含未知的便携包参数。")
+        options.setdefault("mode", {"json": "json_bundle", "zip": "full_pack"}.get(download, "live_brief"))
+        if download == "zip":
+            with tempfile.TemporaryFile() as package:
+                with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as archive:
+                    export_context_pack(store, project, archive=archive, **options)
+                size = package.tell()
+                package.seek(0)
+                self._response_headers(200, size, "application/zip", "VEDA_CONTEXT_PACK.zip")
+                return shutil.copyfileobj(package, self.wfile, length=1024 * 1024)
+        result = export_context_pack(store, project, **options)
+        if download == "md" and "markdown" in result:
+            return self._send(200, result["markdown"].encode("utf-8"), "text/markdown; charset=utf-8", filename=result["filename"])
+        if download == "json" and "schema" in result:
+            data = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            return self._send(200, data, "application/json; charset=utf-8", filename="VEDA_CONTEXT_PACK.json")
+        if download is not None:
+            raise StoreError("下载格式与便携包模式不匹配。")
+        return self._json(result)
+
     def _json(self, data, status=200):
         self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
@@ -107,6 +155,37 @@ class SheetHandler(BaseHTTPRequestHandler):
             raise StoreError("提交的数据应为一个 JSON 对象。")
         return obj
 
+    def _human_action(self):
+        from veda_profiles import require_profile_human
+
+        require_profile_human()
+        same_origin = self.headers.get("Sec-Fetch-Site") == "same-origin" and bool(self.headers.get("Origin"))
+        if same_origin and self.headers.get("Sec-Fetch-Mode") == "navigate" and self.headers.get("Sec-Fetch-User") == "?1":
+            return "form"
+        if same_origin and principal().token_id and self.headers.get_content_type() == "application/json":
+            return "json"
+        raise AuthError("请在核查窗中亲自确认，或使用本地交互式 CLI。")
+
+    def _form(self):
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            raise StoreError("需用核查窗中的表单确认。", 415)
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+            if not 0 <= length <= 48_000:
+                raise ValueError
+            return {name: values[-1] for name, values in parse_qs(
+                self.rfile.read(length).decode("utf-8"), max_num_fields=16,
+            ).items()}
+        except (ValueError, UnicodeError) as error:
+            raise StoreError("无法读取确认表单。") from error
+
+    def _redirect(self, target):
+        self.send_response(303)
+        self.send_header("Location", target)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def _dispatch(self, post=False):
         port = self.server.server_port
         hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -119,7 +198,7 @@ class SheetHandler(BaseHTTPRequestHandler):
         store = self.server.store
         if not post and parts == ["health"]:
             return self._json({
-                "service": "veda-local", "status": "ok", "app_version": APP_VERSION,
+                "service": "veda-local", "build_digest": BUILD_DIGEST, "status": "ok", "app_version": APP_VERSION,
                 "vault_location": vault_location_key(store.vault_path), **store.vault_metadata,
             })
         if parts[:1] != ["api"]:
@@ -133,24 +212,91 @@ class SheetHandler(BaseHTTPRequestHandler):
             return self._dispatch_request(parts, url, store, post)
 
     def _dispatch_request(self, parts, url, store, post):
+        if parts[:2] == ["api", "working-model"]:
+            from veda_profiles import decide_profile, propose_profile, working_model
+
+            if parts == ["api", "working-model"] and not post:
+                return self._json(working_model(store))
+            if parts == ["api", "working-model", "proposals"] and post:
+                obj = self._body()
+                return self._json(propose_profile(
+                    store, obj.get("category"), obj.get("text"), obj.get("source"), obj.get("basis"),
+                    obj.get("expected_version"),
+                ), 201)
+            if len(parts) == 5 and parts[2] == "proposals" and parts[4] in ("confirm", "discard") and post:
+                channel = self._human_action()
+                if channel == "form":
+                    self._form()
+                result = decide_profile(store, parts[3], parts[4])
+                return self._redirect("/?working_model=1") if channel == "form" else self._json(result)
+        if parts[:2] == ["api", "foundation"]:
+            from veda_foundation import (
+                read_foundation_reference, reuse_foundation, review_foundation, save_foundation, search_foundation,
+            )
+
+            if len(parts) in (2, 3) and not post:
+                params = parse_qs(url.query)
+                return self._json(search_foundation(
+                    store, params.get("q", [""])[0], method_id=parts[2] if len(parts) == 3 else None,
+                ))
+            if len(parts) == 4 and parts[2] == "references" and not post:
+                params = parse_qs(url.query)
+                try:
+                    offset = int(params.get("offset", ["0"])[0])
+                except ValueError as error:
+                    raise StoreError("offset 必须是非负行偏移。") from error
+                return self._json(read_foundation_reference(store, parts[3], offset=offset))
+            if parts == ["api", "foundation"] and post:
+                obj = self._body()
+                method_id = obj.pop("id", None)
+                version = obj.pop("expected_version", 0)
+                return self._json(save_foundation(store, obj, method_id=method_id, expected_version=version), 201)
+            if len(parts) == 4 and parts[3] == "reuse" and post:
+                obj = self._body()
+                return self._json(reuse_foundation(
+                    store, obj.get("project_id"), obj.get("expected_version"), obj.get("request_id"),
+                    parts[2], obj.get("method_version"), obj.get("task"),
+                ))
+            if len(parts) == 4 and parts[3] == "review" and post:
+                channel = self._human_action()
+                obj = self._form() if channel == "form" else self._body()
+                if channel == "form":
+                    try:
+                        for field in ("expected_version", "record_revision", "method_version"):
+                            obj[field] = int(obj.get(field, ""))
+                    except ValueError as error:
+                        raise StoreError("请提交项目、记录和共享方法的版本。") from error
+                result = review_foundation(
+                    store, project_id=obj.get("project_id"), expected_version=obj.get("expected_version"),
+                    request_id=obj.get("request_id"), method_id=parts[2], method_version=obj.get("method_version"),
+                    record_id=obj.get("record_id"), record_revision=obj.get("record_revision"),
+                    check_result=obj.get("check_result"),
+                )
+                return self._redirect("/?foundation=1&project=" + quote(obj["project_id"])) if channel == "form" else self._json(result)
         if parts == ["api", "inbox", "review"] and not post:
             require_writer_type()
             projects = store.projects()
-            proposals, conflicts = [], []
+            proposals, conflicts, signals = [], [], {}
             for project in projects:
+                start = len(conflicts)
                 for proposal in list_proposals(store, project["id"], limit=200, status="proposed"):
                     proposals.append({
                         **proposal, "project_name": project["name"], "project_version": project["version"],
                     })
                     for warning in proposal["plan"]["warnings"]:
                         conflicts.append({"title": project["name"], "detail": warning})
-                context = store.context(project["id"], include_history=False)
+                context = store.context(project["id"], include_history=False, include_business=True)
                 for record in context["records"]:
                     if record.get("disputed_by"):
                         conflicts.append({"title": record["title"], "detail": f"Disputed · {project['name']} · {record['disputed_by']}"})
-            return self._json({"proposals": proposals, "conflicts": conflicts})
+                signals[project["id"]] = {
+                    "conflict": len(conflicts) > start,
+                    "delivery": bool(context.get("assets")),
+                    "stale": any(r.get("evidence_stale") for r in context["business_records"] + context["records"]),
+                }
+            return self._json({"proposals": proposals, "conflicts": conflicts, "signals": signals})
         if parts[:2] == ["api", "profiles"]:
-            from veda_profiles import list_profiles, save_profile
+            from veda_profiles import list_profiles
 
             if not post and len(parts) in (2, 3):
                 history = parse_qs(url.query).get("history", ["false"])[0] == "true"
@@ -158,15 +304,13 @@ class SheetHandler(BaseHTTPRequestHandler):
                     store, profile_id=parts[2] if len(parts) == 3 else None, history=history,
                 )})
             if post and len(parts) in (3, 4) and (len(parts) == 3 or parts[3] == "delete"):
-                obj = self._body()
-                return self._json(save_profile(
-                    store, parts[2], obj.get("expected_version"), obj.get("data"), delete=len(parts) == 4,
-                ))
+                raise AuthError("个人工作模型需提交提案，并经本人确认后生效。")
         if parts == ["api", "search"] and post:
             from veda_memory import search
 
             obj = self._body()
-            return self._json(search(store, obj.get("query"), obj.get("project_id"), limit=obj.get("limit", 20)))
+            return self._json(search(store, obj.get("query"), obj.get("project_id"),
+                                     limit=obj.get("limit", 20), as_of=obj.get("as_of")))
         if parts[:2] == ["api", "jobs"]:
             from veda_jobs import list_jobs, queue_status, retry_job, set_paused
 
@@ -181,7 +325,7 @@ class SheetHandler(BaseHTTPRequestHandler):
                 return self._json(set_paused(store, paused))
             if len(parts) == 4 and parts[3] == "retry" and post:
                 return self._json(retry_job(store, parts[2]))
-        if parts[:2] in (["api", "capture"], ["api", "inbox"], ["api", "import"]):
+        if parts[:2] in (["api", "capture"], ["api", "inbox"], ["api", "import"], ["api", "prepare-packet"]):
             from veda_capture_routes import dispatch_capture
 
             if dispatch_capture(self, parts, url, store, post):
@@ -271,6 +415,14 @@ class SheetHandler(BaseHTTPRequestHandler):
                 mime = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
                 content_type = mime + ("; charset=utf-8" if mime.startswith("text/") else "")
             return self._send(200, file.read_bytes(), content_type)
+        if post and len(parts) == 4 and parts[3] == "return-capture":
+            from veda_capture import capture_return
+
+            body = self._body()
+            result = capture_return(store, parts[2], text=body.get("text"), agent_name=body.get("agent_name", ""),
+                                    topic=body.get("topic", ""), sensitivity=body.get("sensitivity", "internal"),
+                                    idempotency_key=body.get("idempotency_key"))
+            return self._json(result, 201 if result["created"] else 200)
         require_writer_type()
         if len(parts) == 2:
             if not post:
@@ -281,11 +433,14 @@ class SheetHandler(BaseHTTPRequestHandler):
             return self._json(store.create_project(obj.get("name"), obj.get("goal", ""), obj.get("request_id")), 201)
         project = parts[2]
         require_project(project)
+        if parts[3:] == ["context-pack"]:
+            return self._context_pack(store, project, url, post)
         if post and parts[3:] not in (["task-context"], ["preview-handoff"], ["export-project"], ["check-conflict"]):
             require_write()
         if not post:
             if len(parts) == 3:
-                return self._json(store.context(project))
+                as_of = parse_qs(url.query, keep_blank_values=True).get("as_of", [None])[0]
+                return self._json(store.context(project, include_business=True, as_of=as_of))
             if len(parts) == 4 and parts[3] == "knowledge":
                 return self._json(store.knowledge(project))
             if len(parts) == 4 and parts[3] == "policy":
@@ -299,8 +454,9 @@ class SheetHandler(BaseHTTPRequestHandler):
 
                 return self._json(project_export_preview(store.vault_path, project))
             if len(parts) == 4 and parts[3] == "HANDOFF.md":
-                task = parse_qs(url.query).get("task", [None])[0]
-                markdown = export_handoff_markdown(store, project, task)
+                query = parse_qs(url.query)
+                markdown = export_handoff_markdown(store, project, query.get("task", [None])[0],
+                                                   as_of=query.get("as_of", [None])[0])
                 return self._send(200, markdown.encode("utf-8"), "text/markdown; charset=utf-8", filename="HANDOFF.md")
             if len(parts) == 4 and parts[3] == "delivery-reviews":
                 qs = parse_qs(url.query)
@@ -353,6 +509,7 @@ class SheetHandler(BaseHTTPRequestHandler):
                 return self._json(submit_outcome(
                     store, project, obj.get("expected_version"), obj.get("request_id"), obj.get("summary"),
                     obj.get("artifact_refs"), obj.get("feedback"),
+                    verification_check=obj.get("verification_check"), check_result=obj.get("check_result"),
                 ), 201)
             if action == "policy":
                 require_admin()
@@ -375,6 +532,7 @@ class SheetHandler(BaseHTTPRequestHandler):
                     candidate_plan=obj.get("candidate_plan"),
                     source_event_id=obj.get("source_event_id"),
                     sensitivity=obj.get("sensitivity", "internal"),
+                    source_event_ids=obj.get("source_event_ids"),
                 ), 201)
             args = (project, obj.get("expected_version"), obj.get("request_id"))
             if action == "preview-handoff":
@@ -407,7 +565,10 @@ class SheetHandler(BaseHTTPRequestHandler):
                     raise StoreError("文件内容无效，请重新选择文件。") from error
                 if len(content) > MAX_FILE_BYTES:
                     raise StoreError("本地首版单个文件上限为 16 MiB。", 413)
-                return self._json(store.save_asset(*args, obj.get("name"), content, obj.get("record_ids", []), obj.get("location", "")))
+                return self._json(store.save_asset(
+                    *args, obj.get("name"), content, obj.get("record_ids", []), obj.get("location", ""),
+                    replaces_asset_id=obj.get("replaces_asset_id"),
+                ))
             if action == "checkpoint":
                 return self._json(store.save_checkpoint(
                     *args, obj.get("done"), obj.get("next_step"), obj.get("checked", ""),
@@ -545,7 +706,7 @@ def start(port, open_browser, vault=None):
 
 def serve(port, vault=None):
     store = Store(vault, create=vault is None)
-    with ThreadingHTTPServer(("127.0.0.1", port), SheetHandler) as server:
+    with VedaWebServer(("127.0.0.1", port), SheetHandler) as server:
         server.store = store
         print(f"Veda 本机底账  {_address(server.server_port)}", flush=True)
         try:

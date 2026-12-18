@@ -240,6 +240,8 @@ def test_doctor_checks_before_and_after_launch_and_reads_projects_through_mcp(re
                     server.kill()
                     server.wait()
     assert result["ok"]
+    from veda_vault import BUILD_DIGEST
+    assert result["build_digest"] == BUILD_DIGEST and len(BUILD_DIGEST) == 64
     checks = result["checks"]
     assert checks["vault"]["project_count"] == 1
     assert checks["mcp_dependencies"]["status"] == "ok"

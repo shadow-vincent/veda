@@ -73,20 +73,33 @@ def enqueue(conn, job_type, payload, *, job_id=None, max_attempts=3, run_after=N
 
 
 def queue_status(store) -> dict:
+    from veda_capture import capture_processing_counts
+
     with store._read_transaction() as conn:
         counts = dict(conn.execute("SELECT status, count(*) FROM jobs GROUP BY status"))
         paused = conn.execute("SELECT paused FROM job_settings WHERE id = 1").fetchone()[0]
-    return {"paused": bool(paused), "counts": counts}
+        processing_counts = capture_processing_counts(conn)
+    return {"paused": bool(paused), "counts": counts, "processing_counts": processing_counts}
 
 
 def list_jobs(store, *, limit=50) -> list[dict]:
+    from veda_capture import capture_processing_state
+
     with store._read_transaction() as conn:
         rows = conn.execute("""
-            SELECT id, job_type, status, attempts, max_attempts, run_after, last_error, cost_tokens,
-                   created_at, updated_at
-            FROM jobs ORDER BY updated_at DESC, id LIMIT ?
+            SELECT j.id, j.job_type, j.status, j.attempts, j.max_attempts, j.run_after, j.last_error, j.cost_tokens,
+                   j.created_at, j.updated_at, e.status AS event_status, e.metadata_json AS event_metadata
+              FROM jobs j LEFT JOIN capture_events e ON j.job_type = 'capture' AND e.id = substr(j.id, 9)
+             ORDER BY j.updated_at DESC, j.id LIMIT ?
         """, (max(1, min(int(limit), 200)),)).fetchall()
-    return [dict(row) for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row)
+        status, metadata = item.pop("event_status"), item.pop("event_metadata")
+        if status is not None:
+            item["processing_state"] = capture_processing_state(status, json.loads(metadata), item["status"])
+        result.append(item)
+    return result
 
 
 def set_paused(store, paused: bool) -> dict:

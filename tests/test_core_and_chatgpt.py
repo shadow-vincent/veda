@@ -523,7 +523,9 @@ def test_veda_core_proposal_sanitization_atomic_apply_revert_and_conflict(tmp_pa
     # Dual-timeline brief check: before vs on/after effective_from
     brief_early = build_task_context(store, pid, "退款审批阈值", purpose="handoff", as_of="2026-05-01")
     early_item = next(item for item in brief_early["items"] if item["record"]["id"] == rec["id"])
-    assert early_item["record"]["time_status"] == "future"
+    assert early_item["record"]["time_status"] == "active"
+    assert early_item["record"]["body"] == "一期超过 1000 元需总监审批"
+    assert early_item["record"]["latest_revision"]["time_status"] == "future"
     assert "未来生效" in brief_early["brief"]
 
     brief_active = build_task_context(store, pid, "退款审批阈值", purpose="handoff", as_of="2026-07-01")
@@ -677,7 +679,9 @@ def test_http_api_and_mcp_core_routes(tmp_path, monkeypatch):
                 f"/api/projects/{pid}/task-context",
                 {"task": "退款审批阈值", "purpose": "handoff", "as_of": "2026-06-01"},
             )
-            assert code == 200 and "未来生效" in brief["brief"]
+            assert code == 200 and "未来日期" in brief["brief"]
+            assert brief["items"][0]["record"]["kind"] == "draft"
+            assert brief["items"][0]["record"]["time_status"] == "future"
 
             code, reverted = call(
                 f"/api/projects/{pid}/proposals/{created_prop['id']}/revert",

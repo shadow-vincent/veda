@@ -224,7 +224,18 @@ def main(argv: list[str] | None = None) -> int:
     markdown = commands.add_parser("handoff-markdown", help="导出带固定原件标识的项目交接 Markdown")
     markdown.add_argument("--project-id", required=True)
     markdown.add_argument("--task", help="附上与本次任务匹配的依据")
+    markdown.add_argument("--as-of", help="业务日期 YYYY-MM-DD")
     markdown.add_argument("--output", metavar="新文件", help="输出到新文件，默认输出到终端")
+    pack = commands.add_parser("export-pack", help="导出六层项目上下文便携包")
+    pack.add_argument("project_id")
+    pack.add_argument("--mode", choices=("live_brief", "full_pack", "json_bundle"), default="live_brief")
+    pack.add_argument("--as-of", help="业务日期 YYYY-MM-DD")
+    pack.add_argument("--topic", default="", help="本次想聊的议题")
+    pack.add_argument("--out", metavar="新文件", help="默认输出到终端")
+    pack.add_argument("--include-profile", action="store_true")
+    pack.add_argument("--include-foundations", action="store_true")
+    pack.add_argument("--no-return-contract", action="store_true")
+    pack.add_argument("--max-chars", type=int, default=3200)
     hooks = commands.add_parser("hooks", help="管理按工作目录启用的宿主项目提示")
     hook_commands = hooks.add_subparsers(dest="hook_action", required=True)
     install = hook_commands.add_parser("install", help="为选定的库和项目启用提示")
@@ -270,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
     core_propose.add_argument("--model", help="指定本次分析使用的模型")
     core_propose.add_argument("--provider", choices=("auto", "chatgpt", "openai-compat"), default="auto")
     core_propose.add_argument("--request-id", help="幂等请求编号")
+    core_propose.add_argument("--candidate-file", type=Path, help="宿主提炼的候选 JSON，无需模型配置")
+    core_propose.add_argument("--event-id", action="append", help="候选所用的采集事件，可重复指定")
     core_list = core_commands.add_parser("proposals", help="列出项目的 Veda Core 候选变更组")
     core_list.add_argument("--project-id", required=True)
     for op_name, op_help in (("apply", "原子采用指定候选变更组"), ("revert", "原子撤销已采用的变更组"), ("reject", "驳回未采用的候选变更组")):
@@ -282,14 +295,17 @@ def main(argv: list[str] | None = None) -> int:
     from veda_hosts import add_host_commands, run_host
     from veda_release import add_release_commands, run_release
 
-    from veda_cli import add_gateway_commands, run_gateway_command
+    from veda_cli import add_gateway_commands, add_working_model_commands, run_gateway_command, run_working_model_command
 
     add_gateway_commands(commands)
+    add_working_model_commands(commands)
     add_host_commands(commands)
     add_release_commands(commands)
     args = parser.parse_args(argv)
     if args.action in {"gateway", "token"}:
         return run_gateway_command(args)
+    if args.action in {"working-model", "foundation"}:
+        return run_working_model_command(args)
     if args.action in {"release", "launch", "doctor"}:
         return run_release(args, PROGRAM_ROOT)
     if args.action in {"serve", "connect"}:
@@ -388,8 +404,18 @@ def main(argv: list[str] | None = None) -> int:
         from veda_store import Store
         from veda_workflow import export_handoff_markdown
 
-        content = export_handoff_markdown(Store(vault, create=False), args.project_id, args.task)
+        content = export_handoff_markdown(Store(vault, create=False), args.project_id, args.task, as_of=args.as_of)
         _write_text(content, args.output)
+    elif args.action == "export-pack":
+        from veda_export import export_context_pack
+        from veda_store import Store
+
+        result = export_context_pack(Store(vault, create=False), args.project_id, mode=args.mode, as_of=args.as_of,
+                                     topic=args.topic, include_profile=args.include_profile,
+                                     include_foundations=args.include_foundations,
+                                     include_return_contract=not args.no_return_contract, max_chars=args.max_chars)
+        _write_text(result["markdown"] if "markdown" in result else json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                    args.out)
     elif args.action == "diff":
         from veda_project_export import diff_vaults, format_vault_diff
 
@@ -417,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
             output = propose_memory_update(
                 store, args.project_id, text=args.text, asset_id=args.asset_id,
                 task=args.task, model=args.model, provider=args.provider, request_id=args.request_id,
+                candidate_plan=json.loads(args.candidate_file.read_text(encoding="utf-8")) if args.candidate_file else None,
+                source_event_ids=args.event_id,
             )
         elif args.core_action == "proposals":
             output = {"proposals": list_proposals(store, args.project_id)}

@@ -286,7 +286,7 @@ def test_old_proposal_survives_a_new_confirmation_under_the_same_record_id(tmp_p
     })
     current = store.save_record(project_id, old["version"], "signed", {
         "id": old["id"], "confirmation": "original", "source_type": "original", "source_asset_id": evidence["id"],
-        "source": "原件第一句", "quote": "仅确认一期。", "kind": "adopted",
+        "source": "L1", "quote": "仅确认一期。", "kind": "adopted",
     })
     patch = {"id": old["id"], "revision": old["revision"], "scope": "全部阶段", "body": "扩大试行范围"}
     payload = {"done": "提出扩大范围", "records": [{"record": patch}]}
@@ -330,10 +330,10 @@ def test_confirmed_scope_cannot_be_inherited_by_inferred_candidate(tmp_path):
     original = store.save_record(project_id, evidence["version"], "confirmed", {
         "title": "处理口径", "kind": "adopted", "scope": "一期", "body": "人工处理",
         "confirmation": "original", "source_type": "original", "source_asset_id": evidence["id"],
-        "quote": "一期依旧采用人工。", "source": "回函第一句",
+        "quote": "一期依旧采用人工。", "source": "L1",
         "scope_decisions": {"invoice": {"scope": "一期发票", "body": "人工处理", "kind": "adopted",
                             "confirmation": "original", "source_type": "original", "source_asset_id": evidence["id"],
-                            "quote": "一期依旧采用人工。", "source": "回函第一句", "confirmed_by": "客户财务"}},
+                            "quote": "一期依旧采用人工。", "source": "L1", "confirmed_by": "客户财务"}},
     })
     payload = {"done": "新增待核定假设", "records": [{"record": {
         "id": original["id"], "scope_decisions": {"invoice": {"source_type": "inferred", "body": "可能改为自动"}},

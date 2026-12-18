@@ -14,6 +14,10 @@ Veda 围绕一次可核对的项目交接组织数据。一次交接需要知道
 | 采集与检索 | 收件箱、导入预览、重复内容识别和出处保留。基础检索用 SQLite FTS5，可结合本机向量索引 | [veda_capture.py](veda_capture.py)、[veda_memory.py](veda_memory.py)、[veda_embeddings.py](veda_embeddings.py) |
 | 权限与可选模型 | 核验角色和项目范围，按明确配置运行分析任务，记录候选变更并等待复核 | [veda_auth.py](veda_auth.py)、[veda_core.py](veda_core.py)、[veda_jobs.py](veda_jobs.py)、[veda_providers.py](veda_providers.py) |
 
+## 对话与上下文包
+
+[对话解析](veda_conversation.py) 识别 Markdown 消息和出处，导入后由宿主提炼候选。人工确认时可通过[证据核查](veda_evidence.py)比对固定原件的引文和位置。[上下文包](veda_export.py)可供其他助手接手，返回内容先进入收件箱复核。
+
 ## 一次交接的读写
 
 1. **固定证据。** 登记文件字节并生成资产 ID 和 SHA-256。判断引用具体资产及页、段落、幻灯片或单元格位置。相同文件内容可复用底层存储。

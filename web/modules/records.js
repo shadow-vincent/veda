@@ -21,6 +21,8 @@ import {
 export function recordById(id, revision) {
   const current = state.records.find((record) => record.id === id);
   if (revision == null || current?.revision === revision) return current;
+  const operative = state.businessRecords.find((record) => record.id === id && record.revision === revision);
+  if (operative) return operative;
   const saved = state.history.find((event) => ['record_saved', 'method_reused'].includes(event.type) &&
     event.entity_id === id && event.after?.revision === revision);
   return saved?.after;
@@ -43,8 +45,7 @@ export function relatedAssetsForRecord(record) {
 }
 
 export function recordNeedsAttention(record) {
-  const check = (item) => ['open', 'draft'].includes(item.kind)
-    || (item.kind === 'trial' && Boolean(item.revisit))
+  const check = (item) => item.evidence_stale || ['open', 'trial', 'draft'].includes(item.kind)
     || (item.kind === 'adopted' && item.confirmation === 'none');
   if (check(record)) return true;
   return Object.values(record.scope_decisions || {}).some(check);
@@ -162,8 +163,12 @@ export function renderRecordList(container, records, emptyMessage) {
     if (summary) main.appendChild(node('span', 'record-summary', summary));
     main.appendChild(node('span', 'record-sub', recordSubtitle(record)));
     row.appendChild(main);
+    if (record.evidence_stale) row.append(node('span','record-cue is-warn','依据更新'));
+    if (record.kind === 'adopted' && record.confirmation === 'none') {
+      row.appendChild(node('span', 'record-cue is-warn', '业务未确认'));
+    }
     row.appendChild(node('span', `record-cue ${cueClassForRecord(record)}`, recordKindLabel(record)));
-    row.addEventListener('click', () => openRecordDrawer(record.id));
+    row.addEventListener('click', () => openRecordDrawer(record.id, record.revision));
     container.appendChild(row);
   });
 }
@@ -225,8 +230,9 @@ function appendScopedDecisions(container, record, historical) {
     card.append(node('h3', null, piece.scope || key), node('p', null, piece.body || ''),
       node('p', 'review-meta', [kindLabel(piece.kind), confirmationLabel(piece.confirmation), piece.confirmed_by].filter(Boolean).join(' · ')));
     if (piece.source || piece.quote) card.appendChild(node('p', 'detail-source', [piece.source, piece.quote].filter(Boolean).join('\n')));
+    if (piece.evidence_stale) card.append(node('p', 'form-error', '此项依据已更新，待复核'));
     if (piece.source_asset_id) card.appendChild(button('打开确认依据', 'link-button', () => openAssetDrawer(piece.source_asset_id)));
-    [['判断理由', piece.reason], ['备选做法', piece.alternative], ['反证', piece.counterevidence], ['何时重看', piece.revisit]].forEach(
+    [['验证检查', piece.verification_check], ['检查结果', piece.check_result], ['判断理由', piece.reason], ['备选做法', piece.alternative], ['反证', piece.counterevidence], ['何时重看', piece.revisit]].forEach(
       ([label, value]) => { if (value) card.appendChild(detailBlock(label, value)); });
     if (!historical) card.appendChild(button('核定此范围', 'link-button', () => openScopeEditor(record, key)));
     section.appendChild(card);
@@ -237,6 +243,9 @@ function appendScopedDecisions(container, record, historical) {
 
 function buildRecordDetail(record, historical) {
   const body = node('div', 'detail-stack');
+  if (record.evidence_stale) body.append(node('p', 'form-error', '依据已更新，请核对新原件并修订引用。'));
+  if (record.verification_check) body.append(detailBlock('验证检查', record.verification_check));
+  if (record.check_result) body.append(detailBlock('检查结果', record.check_result));
   const candidate = isReuseCandidate(record);
   const entry = historical ? null : state.knowledge.get(record.id);
   const assets = (entry?.assets || relatedAssetsForRecord(record)).map((asset) => assetById(asset.id) || asset);
@@ -265,6 +274,21 @@ function buildRecordDetail(record, historical) {
   source.appendChild(node('h3', 'detail-heading', '依据与出处'));
   source.appendChild(node('p', 'detail-source', [sourceLabel(record.source_type), record.source || '出处未登记'].join(' · ')));
   if (record.quote) source.appendChild(node('p', 'quote', record.quote));
+  if (record.origin) {
+    const origin = record.origin;
+    const row = node('div', 'detail-origin');
+    row.append(node('h4', 'detail-heading', '原对话出处'));
+    const description = [origin.platform, origin.title, origin.source_ref, origin.message_ref, origin.captured_at].filter(Boolean);
+    if (description.length) row.append(node('p', 'detail-source', description.join(' · ')));
+    if (/^https?:\/\//i.test(origin.deep_link || '')) {
+      const link = node('a', 'link-button', '打开原对话');
+      link.href = origin.deep_link;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      row.append(link);
+    }
+    source.append(row);
+  }
   if (original) source.appendChild(recordAssetButton(original, record));
   body.appendChild(source);
   appendScopedDecisions(body, record, historical);
@@ -308,12 +332,12 @@ export function openRecordDrawer(id, revision, focusMethod = false) {
   const foot = node('div', 'overlay-actions');
   const historical = recordById(id)?.revision !== record.revision;
   if (historical) {
-    foot.appendChild(button('查看当前积累', 'button button-primary', () => openRecordDrawer(id)));
+    foot.appendChild(button('查看最新修订', 'button button-primary', () => openRecordDrawer(id)));
   } else {
     foot.appendChild(button('修订记录', 'button', () => openRecordEditor(record)));
     foot.appendChild(button('用于本项目任务', 'button button-primary', () => actions.openTaskContext([record.id])));
   }
-  const label = `${historical ? '历史口径' : recordKindLabel(record)} · 修订 ${record.revision}`;
+  const label = `${historical && record.time_status !== 'active' ? '历史口径' : recordKindLabel(record)} · 修订 ${record.revision}`;
   const body = buildRecordDetail(record, historical);
   openDrawer(text(record.title, '未命名记录'), label, body, foot, { type: 'record-detail', id, revision: record.revision });
   const heading = focusMethod && body.querySelector('.method-heading h3');
@@ -362,6 +386,8 @@ function makeRecordForm(record) {
   form.appendChild(formField('为什么这样判断', textareaControl('recordReason', record ? record.reason : '', '解决什么问题，为什么暂取这个做法？')));
   form.appendChild(formField('曾排除的方案', textareaControl('recordAlternative', record ? record.alternative : '', '曾考虑但没有采用的方案；没有可留空。')));
   form.appendChild(formField('反证或新反馈', textareaControl('recordCounterevidence', record ? record.counterevidence : '', '什么情况会削弱或推翻这条判断？')));
+  form.append(formField('验证检查', inputControl('text', 'recordCheck', record?.verification_check, '用哪个反例检验判断？')),
+    formField('检查结果', inputControl('text', 'recordResult', record?.check_result, '实际观察到了什么？')));
   form.appendChild(formField('何时复看', textareaControl('recordRevisit', record ? record.revisit : '', '约定的复看条件、日期或责任人。')));
   form.appendChild(formField('业务生效日（可选）', inputControl('text', 'recordEffectiveFrom', record && record.effective_from ? record.effective_from : '', 'YYYY-MM-DD，例如 2026-07-01；留空表示立即可用')));
 
@@ -389,6 +415,7 @@ function recordPayloadFromForm(form) {
     reason: value('recordReason'),
     alternative: value('recordAlternative'),
     counterevidence: value('recordCounterevidence'),
+    verification_check: value('recordCheck'), check_result: value('recordResult'),
     revisit: value('recordRevisit'),
     confirmation: value('recordConfirmation'),
     effective_from: value('recordEffectiveFrom'),
@@ -718,6 +745,7 @@ export function openScopeEditor(record, key = '') {
   const labels = {
     scope: '适用范围', body: '该项判断', kind: '采用状态', confirmation: '业务确认', source_type: '来源类型',
     confirmed_by: '谁确认', source: '材料提供者或出处', source_asset_id: '固定证据', quote: '确认原话或定位',
+    verification_check: '验证检查', check_result: '检查结果',
     reason: '判断理由', alternative: '其他解释或备选', counterevidence: '反证或反馈', revisit: '何时重看'
   };
   const options = {

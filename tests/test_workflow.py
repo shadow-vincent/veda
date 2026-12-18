@@ -24,7 +24,7 @@ def test_markdown_carries_exact_sources_delivery_roles_and_review_location(tmp_p
     evidence = store.save_asset(project_id, project["version"], "source", "确认纪要.md", minutes, [], "第 7 行")
     record = store.save_record(project_id, evidence["version"], "decision", {
         "title": "仅审批环节采用", "body": "试行审批规则", "scope": "仅常规申请",
-        "kind": "adopted", "source_type": "original", "source": "确认纪要.md 第 7 行",
+        "kind": "adopted", "source_type": "original", "source": "确认纪要.md L7-L8",
         "quote": "只同意常规申请。\n例外请单列。", "reason": "主管确认当前范围",
         "confirmation": "original", "source_asset_id": evidence["id"],
     })
@@ -58,7 +58,7 @@ def test_markdown_carries_exact_sources_delivery_roles_and_review_location(tmp_p
     markdown = export_handoff_markdown(store, project_id)
     contents = (
         "匿名咨询试点", f"**项目版本** {version}", f"**交接 ID** {receipt['id']}", "**请求编号** shipment",
-        "登记演示与当前蓝图", "已对照常规分支", "未核查例外分支", "试行审批规则", "确认纪要.md 第 7 行",
+        "登记演示与当前蓝图", "已对照常规分支", "未核查例外分支", "试行审批规则", "确认纪要.md L7-L8",
         "只同意常规申请。", "例外请单列。", "仅常规申请", "主管确认当前范围", "底账标记为已核对原件",
         "**固定修订** 1", "**当前判断另有修订** 2", "4.2 非常规审批", "**复核状态** 未检查",
         "请确认例外申请的范围", "确认例外申请后修改第 4.2 节", "## 固定原件清单",

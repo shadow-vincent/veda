@@ -4,6 +4,13 @@ import { overlayFocus, state } from './state.js';
 
 export const $ = (id) => document.getElementById(id);
 
+export const quoteCheckLabels = {
+  matched: '引文与指定位置匹配',
+  elsewhere: '引文出现在其他位置',
+  not_found: '未在可提取文本中找到引文',
+  unverifiable: '无法自动核验引文位置',
+};
+
 export function clear(element) {
   while (element && element.firstChild) element.removeChild(element.firstChild);
   return element;
@@ -143,10 +150,16 @@ export function isReuseCandidate(record) {
 }
 
 export function recordKindLabel(record) {
+  if (record.time_status === 'future') {
+    if (record.kind === 'adopted') return '未来生效';
+    if (record.kind === 'rejected') return '未来撤回';
+    return `${kindLabel(record.kind)} · 未来日期`;
+  }
   return isReuseCandidate(record) ? '跨项目候选' : kindLabel(record.kind);
 }
 
 export function cueClassForRecord(record) {
+  if (record.time_status === 'future') return 'is-warn';
   if (record.kind === 'adopted') return 'is-success';
   if (record.kind === 'open' || record.kind === 'trial' || record.kind === 'draft') return 'is-warn';
   if (record.kind === 'rejected') return 'is-danger';

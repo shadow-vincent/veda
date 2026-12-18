@@ -34,12 +34,12 @@ def test_selected_project_portable_copy_preserves_audit_and_excludes_foreign_mat
     store = Store(source, create=False)
     other = store.create_project("FOREIGN-PRIVATE-PROJECT", "FOREIGN-PRIVATE-GOAL")
     other_id = other["id"]
-    foreign_bytes = b"FOREIGN-PRIVATE-BLOB" * 500
+    foreign_bytes = b"FOREIGN-PRIVATE-QUOTE\n" + b"FOREIGN-PRIVATE-BLOB" * 500
     foreign = store.save_asset(other_id, 1, "foreign-proof", "FOREIGN-PRIVATE-ASSET.md", foreign_bytes, [])
     foreign_record = store.save_record(other_id, foreign["version"], "foreign-decision", {
         "title": "FOREIGN-PRIVATE-RECORD", "body": "FOREIGN-PRIVATE-BODY",
         "source_type": "original", "source_asset_id": foreign["id"],
-        "source": "FOREIGN-PRIVATE-POSITION", "quote": "FOREIGN-PRIVATE-QUOTE",
+        "source": "FOREIGN-PRIVATE-POSITION L1", "quote": "FOREIGN-PRIVATE-QUOTE",
     })
     method = store.save_method(other_id, foreign_record["version"], "foreign-method", foreign_record["id"], 1, METHOD)
     shared_bytes = b"Same bytes, separately registered in each project."

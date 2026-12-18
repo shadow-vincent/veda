@@ -19,8 +19,8 @@ DATABASE_NAME = "veda.sqlite3"
 MARKER_NAME = "veda-vault.json"
 RELEASE_MARKER = "veda-release.json"
 FORMAT_VERSION = 1
-SCHEMA_VERSION = 4
-APP_VERSION = "0.5.2"
+SCHEMA_VERSION = 6
+APP_VERSION = "0.7.1"
 PORTABLE_FILES = (
     "veda.py",
     "veda_app.py",
@@ -28,16 +28,23 @@ PORTABLE_FILES = (
     "veda_cli.py",
     "veda_capture.py",
     "veda_capture_routes.py",
+    "veda_conversation.py",
     "veda_jobs.py",
     "veda_embeddings.py",
     "veda_memory.py",
     "veda_profiles.py",
+    "veda_evidence.py",
+    "veda_export.py",
+    "veda_packets.py",
+    "veda_foundation.py",
+    "scripts/com.veda.backup.plist",
     "integrations/macos-capture/README.md",
     "integrations/macos-capture/capture.sh",
     "scripts/__init__.py",
     "scripts/backup_veda.py",
     "integrations/grok-bot/veda-skill.md",
     "web/modules/gateway.js",
+    "web/modules/context-pack.js",
     "veda_content.py",
     "veda_core.py",
     "veda_handoff.py",
@@ -71,6 +78,18 @@ PORTABLE_FILES = (
     "web/modules/assets.js",
     "web/modules/workflows.js",
 )
+def _build_digest():
+    digest = hashlib.sha256()
+    for name in PORTABLE_FILES:
+        if name.endswith((".py", ".js", ".html", ".css")):
+            path = PROGRAM_ROOT / name
+            digest.update(name.encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes() if path.is_file() else b"").digest())
+    return digest.hexdigest()
+
+
+# Capture once, before serving requests, so disk edits cannot mask a stale process.
+BUILD_DIGEST = _build_digest()
 _LEGACY_TABLES = {
     "projects", "blobs", "record_versions", "assets", "checkpoints", "history", "request_log",
 }
@@ -133,6 +152,8 @@ def _check_schema(conn):
         required |= {"record_scope_decisions", "delivery_impacts", "delivery_review_results", "handoff_runs"}
     if version >= 4:
         required |= {"actors", "api_tokens", "gateway_policy"}
+    if version >= 5:
+        required |= {"profile_proposals", "foundation_methods", "foundation_references", "foundation_record_refs"}
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if not required <= tables:
         raise VaultError("Veda 数据库缺少必要的数据表。")
@@ -171,6 +192,11 @@ def _check_integrity(conn):
     for rowid, fingerprint, size, storage_type, content_size in rows:
         if storage_type != "blob" or content_size != size or _blob_sha256(conn, rowid, size) != fingerprint:
             raise VaultError(f"Veda 数据库中的固定原件校验失败：{fingerprint}。")
+
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 5:
+        for digest, content in conn.execute("SELECT sha256, content FROM foundation_references"):
+            if not isinstance(content, bytes) or hashlib.sha256(content).hexdigest() != digest:
+                raise VaultError("个人方法库固定原文摘要校验失败。")
 
 
 def _database_id(conn):

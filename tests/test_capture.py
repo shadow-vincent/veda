@@ -127,13 +127,16 @@ def test_dedup_does_not_cross_project_or_sensitivity_and_flags_wording_variants(
 def test_existing_schema_four_opens_with_capture_source_support(store):
     original = capture(store, source="manual", text="Pre-upgrade capture", idempotency_key="before")
     with store._transaction(write=True) as conn:
+        conn.execute("PRAGMA user_version = 4")
         conn.execute("DROP TABLE capture_sources")
         conn.execute("DROP INDEX capture_by_content")
     reopened = Store(store.vault_path)
     merged = capture(reopened, source="agent", text="Pre-upgrade capture", idempotency_key="after")
     assert not merged["created"] and merged["event_id"] == original["event_id"]
     with reopened._read_transaction() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        from veda_vault import SCHEMA_VERSION
+
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def _export():
@@ -357,3 +360,19 @@ def test_import_rollback_rejects_pending_core_candidates_atomically(store):
     assert get_proposal(store, project_id, applied_plan["id"])["status"] == "applied"
     with pytest.raises(StoreError, match="rejected"):
         apply_proposal(store, project_id, open_plan["id"], 2, "no-longer-pending")
+
+
+def test_defer_keep_resume_and_archive_retain_the_original(store):
+    from veda_capture import triage_event, archive_event
+    from veda_core import process_capture_job
+    pid = store.create_project("收件箱演练")["id"]
+    source = "核对修订前后的签名"
+    eid = capture(store, source="manual", text=source, project_id=pid, idempotency_key="a")["event_id"]
+    for state in ("later", "keep", "resume"):
+        event = triage_event(store, eid, state)
+        assert event["metadata"]["triage"] == state
+        if state != "resume":
+            process_capture_job(store, {"event_id": eid})
+            assert get_event(store, eid)["status"] == "queued"
+    archive_event(store, eid)
+    assert get_event(store, eid)["text"] == source and not list_inbox(store)["events"]

@@ -403,6 +403,8 @@ class LocalAppTests(unittest.TestCase):
                         "/modules/assets.js",
                         "/modules/records.js",
                         "/modules/workflows.js",
+                        "/modules/gateway.js",
+                        "/modules/context-pack.js",
                     ):
                         with client.open(origin + path, timeout=3) as resp:
                             self.assertEqual(resp.headers.get_content_type(), "text/javascript")

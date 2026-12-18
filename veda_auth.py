@@ -178,6 +178,8 @@ def create_token(
     require_unrestricted()
     if not isinstance(actor_type, str) or actor_type not in ACTOR_TYPES:
         raise AuthError("actor_type 必须是 human、agent 或 capture。", 400)
+    if actor_type == "human" and principal().actor_type != "human":
+        raise AuthError("只能由真人管理员签发真人令牌。")
     if not isinstance(role, str) or role not in ROLES:
         raise AuthError("role 必须是 read、write 或 admin。", 400)
     if not isinstance(allowed_projects, (list, tuple)) or not allowed_projects or any(

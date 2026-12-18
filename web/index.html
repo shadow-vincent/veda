@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>Veda · 项目记忆工作台</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -74,19 +75,23 @@
               <p id="projectGoal" class="project-goal">—</p>
             </div>
             <div class="project-head-actions">
-              <button id="newRecordButton" class="button button-primary" type="button">＋ 记一条口径</button>
+              <button id="taskContextButton" class="button button-primary" type="button">接手任务</button>
+              <button id="contextPackButton" class="button button-export" type="button">导出给其他助手</button>
+              <button id="attentionButton" class="button button-subtle" type="button">核对受影响位置 / 待确认</button>
+              <button id="checkpointButton" class="button button-subtle" type="button">完成交接</button>
               <details id="toolsMenu" class="tools-menu">
                 <summary class="button button-subtle">更多 ▾</summary>
                 <div class="tools-menu-panel" role="menu">
                   <div class="tools-menu-group">交接与协同</div>
-                  <button id="checkpointButton" class="tools-menu-item" type="button" role="menuitem">完成交接（写停点）</button>
-                  <button id="taskContextButton" class="tools-menu-item" type="button" role="menuitem">生成任务简报（给 Agent）</button>
+                  <button id="newRecordButton" class="tools-menu-item" type="button" role="menuitem">记一条口径</button>
                   <button id="reviewBoardButton" class="tools-menu-item" type="button" role="menuitem">交付位置复核</button>
                   <div class="tools-menu-divider"></div>
                   <div class="tools-menu-group">导出与携带</div>
                   <a id="handoffDownload" class="tools-menu-item" download="HANDOFF.md" role="menuitem">导出交接稿（Markdown）</a>
                   <button id="exportProjectButton" class="tools-menu-item" type="button" role="menuitem">打包携带此项目</button>
                   <div class="tools-menu-divider"></div>
+                  <button id="workingButton" class="tools-menu-item" type="button" role="menuitem">工作偏好</button>
+                  <button id="foundationButton" class="tools-menu-item" type="button" role="menuitem">个人方法库</button>
                   <div class="tools-menu-group">实验功能</div>
                   <button id="corePanelButton" class="tools-menu-item" type="button" role="menuitem" aria-label="待审提议（实验功能）">待审提议</button>
                 </div>
@@ -118,9 +123,9 @@
           <section id="panelOverview" class="tab-panel" data-panel="overview">
             <div class="summary-grid" aria-label="项目摘要">
               <button class="summary-card" type="button" data-jump-tab="decisions">
-                <span class="summary-label">已定口径</span>
+                <span class="summary-label">当前适用口径</span>
                 <strong id="statCurrent" class="summary-value">0</strong>
-                <span class="summary-hint">正式生效的规则与判断</span>
+                <span class="summary-hint">按业务日期适用的已采用判断</span>
               </button>
               <button class="summary-card is-attention" type="button" id="statOpenCard" data-jump-tab="overview">
                 <span class="summary-label">待我确认</span>
@@ -156,12 +161,19 @@
             <section class="card-section" aria-labelledby="overviewRecentTitle">
               <div class="section-head">
                 <div>
-                  <h2 id="overviewRecentTitle">最近生效的口径</h2>
-                  <p class="section-desc">只展示最近 5 条正式口径；点右侧可查看全部。</p>
+                  <h2 id="overviewRecentTitle">当前适用的口径</h2>
+                  <p class="section-desc">展示最近 5 条当前适用口径。确认状态见各条记录。</p>
                 </div>
                 <button class="link-button" type="button" data-jump-tab="decisions">查看全部口径 →</button>
               </div>
               <div id="overviewCurrentPreview" class="record-list"></div>
+            </section>
+            <section class="card-section" id="upcomingSection" aria-labelledby="upcomingTitle" hidden>
+              <div class="section-head">
+                <h2 id="upcomingTitle">未来日期的修订</h2>
+                <span id="upcomingCount" class="section-count">0 条</span>
+              </div>
+              <div id="upcomingRecords" class="record-list"></div>
             </section>
           </section>
 
@@ -170,8 +182,8 @@
             <section class="card-section" aria-labelledby="currentTitle">
               <div class="section-head">
                 <div>
-                  <h2 id="currentTitle">已定口径（正式生效）</h2>
-                  <p class="section-desc">所有 Agent 在接手本项目时默认遵循这些已批准口径；点击条目可查看依据出处与修订史。</p>
+                  <h2 id="currentTitle">当前适用口径</h2>
+                  <p class="section-desc">点击条目可查看确认状态、依据出处与修订史。</p>
                 </div>
                 <span id="currentCount" class="section-count">0 条</span>
               </div>

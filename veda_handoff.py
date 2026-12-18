@@ -411,7 +411,7 @@ class HandoffMixin:
                 self._text(value, field, self._TEXT_LIMIT, allow_empty=False)
         elif confirmed_by.strip():
             raise _error("未确认的判断不能填写确认人")
-        self._validate_record_evidence(conn, project_id, after)
+        self._validate_record_evidence(conn, project_id, after, before)
         current_revision = before["revision"] if before is not None else None
         issue = None
         if "revision" in patch and patch["revision"] != current_revision:

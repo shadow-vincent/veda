@@ -16,7 +16,7 @@ from tempfile import NamedTemporaryFile
 
 from veda_content import MAX_FILE_BYTES
 from veda_store import Store, StoreError
-from veda_tasks import _CONFIRMATION, _KIND, _RELATION, _SOURCE, build_task_context
+from veda_tasks import _CONFIRMATION, _KIND, _RELATION, _SOURCE, _pending_items, build_task_context
 from veda_vault import resolve_vault, vault_info
 
 
@@ -63,6 +63,7 @@ def _record_details(lines, record, asset_roles):
         ("scope", "适用范围"), ("body", "登记内容"), ("reason", "判断理由"),
         ("source", "出处或位置"), ("quote", "原文摘录"), ("confirmed_by", "确认人"),
         ("alternative", "备选做法"), ("counterevidence", "反证"), ("revisit", "复看条件"),
+        ("verification_check", "验证检查"), ("check_result", "检查结果"),
     ):
         _field(lines, label, record.get(field))
     asset_id = record.get("source_asset_id")
@@ -110,23 +111,28 @@ def _review_details(lines, impact, asset_roles):
             asset_roles.setdefault(evidence_id, []).append("复核依据")
 
 
-def export_handoff_markdown(store, project_id, task=None) -> str:
+def export_handoff_markdown(store, project_id, task=None, *, as_of=None) -> str:
     """Render the current handoff and its exact evidence identifiers as Markdown."""
 
-    snapshot = store.task_snapshot(project_id)
+    snapshot = store.task_snapshot(project_id, as_of=as_of, portable_history=task is None)
     project = snapshot["project"]
     task_context = None
     if task is not None:
-        task_context = build_task_context(store, project_id, task, snapshot=snapshot)
+        task_context = build_task_context(store, project_id, task, snapshot=snapshot, as_of=as_of)
 
     lines = [f"# {_inline(project['name'])} · Veda 交接", ""]
+    checkpoint = snapshot["checkpoint"]
+    fallback = task is None and not (checkpoint or {}).get("record_refs")
+    if fallback:
+        lines.extend(("> 当前尚无正式停点，以下基于项目当前有效底账导出。" if not (checkpoint or {}).get("handoff") else
+                      "> 当前停点尚未关联判断，以下基于项目当前有效底账导出。", ""))
+        _field(lines, "业务日期", snapshot["business_as_of"])
     _field(lines, "项目 ID", project["id"])
     _field(lines, "项目版本", project["version"])
     _field(lines, "项目目标", project["goal"])
     if task_context:
         _field(lines, "本次任务", task_context["task"])
 
-    checkpoint = snapshot["checkpoint"]
     handoff = (checkpoint or {}).get("handoff") or {}
     asset_roles = {}
     lines.extend(("", "## 当前交接", ""))
@@ -149,6 +155,12 @@ def export_handoff_markdown(store, project_id, task=None) -> str:
     if task_context:
         pending.extend(item for item in task_context["pending_items"]
                        if item["source"] not in {"handoff", "checkpoint"})
+    elif fallback:
+        pending_records = {item["record"]["id"]: item for item in snapshot["business_items"]}
+        applicable = [{**pending_records[record["id"]],
+                       "record": {key: value for key, value in record.items() if key != "latest_revision"}}
+                      for record in snapshot["portable_records"] if record["time_status"] != "future"]
+        pending.extend(_pending_items({}, None, applicable, "record", include_unconfirmed_adopted=True))
     lines.extend(("", "## 待确认", ""))
     if checkpoint:
         _field(lines, "已登记待核查", checkpoint["unchecked"])
@@ -160,7 +172,15 @@ def export_handoff_markdown(store, project_id, task=None) -> str:
 
     current = {item["record"]["id"]: item["record"] for item in snapshot["items"]}
     records = {(record["id"], record["revision"]): record for record in snapshot.get("checkpoint_records", ())}
-    refs = {(ref["id"], ref["revision"]): "交接登记" for ref in (checkpoint or {}).get("record_refs", ())}
+    refs = {(ref["id"], ref["revision"]): "交接登记" for ref in (checkpoint or {}).get("record_refs", ()) if not fallback}
+    if fallback:
+        for record in snapshot["portable_records"]:
+            if record["time_status"] != "future":
+                ref = (record["id"], record["revision"])
+                records[ref] = record
+                refs[ref] = "业务日期底账"
+        for asset in snapshot["assets"]:
+            asset_roles.setdefault(asset["id"], ["项目固定原件"])
     handoff_changes = {(saved["id"], saved["revision"]): change
                        for change in handoff.get("records", ()) if (saved := change.get("saved_record"))}
     if task_context:

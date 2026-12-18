@@ -6,6 +6,7 @@ import posixpath
 import re
 import stat
 import zipfile
+from bisect import bisect_right
 from pathlib import Path
 from unicodedata import normalize
 from xml.etree import ElementTree
@@ -212,7 +213,7 @@ def _extract_pptx(content, sections):
         raise StoreError("无法提取该 PowerPoint 文件的正文，可下载原件查看。", 422) from error
 
 
-def _extract_xlsx(content, sections):
+def _extract_xlsx(content, sections, cells_by_position=None):
     oversized = "表格正文过大，可下载原件查看。"
     try:
         budget = [MAX_XML_BYTES]
@@ -274,6 +275,8 @@ def _extract_xlsx(content, sections):
                         if cleaned:
                             ref = cell.attrib.get("r", "").strip()
                             cells.append(f"{ref}: {cleaned}" if ref else cleaned)
+                            if ref and cells_by_position is not None:
+                                cells_by_position.setdefault((sheet_name, ref), []).append((len(lines) + 1, cleaned))
                     if cells:
                         lines.append(" | ".join(cells))
                         if len(lines) > MAX_EXTRACTED_LINES:
@@ -303,7 +306,7 @@ def _is_section_header(file_format, line):
 _TEXT_PAGE = re.compile(r"^\s*(?:#{1,6}\s*)?(?:\[Page\s+([0-9]{1,7})\]|第\s*([0-9]{1,7})\s*页)(?:[\s：:]+.*)?$", re.I)
 
 
-def extract_text(meta, content):
+def extract_text(meta, content, *, cells_by_position=None):
     """Extract fixed text once, preserving its original pagination coordinates."""
     sections = []
     suffix = Path(meta["name"]).suffix.lower()
@@ -314,7 +317,7 @@ def extract_text(meta, content):
         lines = _extract_pptx(content, sections)
         file_format, coverage = "pptx", "按幻灯片顺序编号，含文本框、表格与演讲者备注。图片、图表样式及批注未提取。"
     elif suffix == ".xlsx":
-        lines = _extract_xlsx(content, sections)
+        lines = _extract_xlsx(content, sections, cells_by_position)
         file_format, coverage = "xlsx", "按工作表与非空行编号，含文本与缓存数值。公式逻辑、图表、批注及隐藏格式未提取。"
     elif suffix in TEXT_TYPES or not suffix:
         enc = "utf-16" if content.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
@@ -334,6 +337,126 @@ def extract_text(meta, content):
     else:
         raise StoreError("此格式已保存原件，暂不支持文本预览。", 422)
     return lines, file_format, coverage, sections
+
+
+_CITATION_LINE = re.compile(
+    r"(?:第\s*)?(?:(?<![\w.])L\s*(\d{1,7})(?:\s*[-–至]\s*L?\s*(\d{1,7}))?\b|"
+    r"(\d{1,7})\s*(?:行|段))", re.I
+)
+_CITATION_PAGE = re.compile(r"(?:第\s*(\d{1,7})\s*(?:页|张)|\b(?:Page|Slide)\s+(\d{1,7})\b)", re.I)
+_CITATION_CELL = re.compile(r"(?P<sheet>[^!]+)!(?P<cell>\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6})$", re.I)
+
+
+def _quote_pattern(quote):
+    needle = " ".join(quote.split())
+    if not needle:
+        return None
+    pattern = re.escape(needle)
+    if needle[0].isascii() and needle[0].isalnum():
+        pattern = r"(?<![0-9A-Za-z])" + pattern
+    if needle[0].isdigit():
+        pattern = r"(?<![0-9][.,，．])(?<![+−－-])" + pattern
+    if needle[-1].isascii() and needle[-1].isalnum():
+        pattern += r"(?![0-9A-Za-z])"
+    if needle[-1].isdigit():
+        pattern += r"(?![.,，．][0-9])"
+    # A fragment immediately following a negation can reverse the meaning of a quote.
+    return re.compile(r"(?<![不未无勿非莫])(?<!不得)(?<!禁止)"
+                      r"(?<![不未无勿非莫] )(?<!不得 )(?<!禁止 )" + pattern)
+
+
+def _quote_lines(lines, pattern, start, stop):
+    """Find a verbatim excerpt and map it back to the fixed file's lines."""
+    text = []
+    # Map normalized text back to the original lines without storing a map per character.
+    offsets = []
+    end = 0
+    for number in range(start, stop + 1):
+        line = " ".join(lines[number - 1].split())
+        if not line:
+            continue
+        offsets.append((end, number))
+        text.append(line)
+        end += len(line) + 1
+    if match := pattern.search(" ".join(text)):
+        return [offsets[bisect_right(offsets, (index, stop)) - 1][1]
+                for index in (match.start(), match.end() - 1)]
+    return None
+
+
+def extract_citation_text(meta, content):
+    cells = {}
+    try:
+        lines, file_format, _, sections = extract_text(meta, content, cells_by_position=cells)
+    except StoreError as error:
+        if error.status != 422:
+            raise
+        return None
+    return lines, file_format, sections, cells
+
+
+def verify_asset_quote(meta, extracted, source, quote):
+    """Verify wording and position against the fixed file, independent of business approval."""
+    result = {"asset_id": meta["id"], "sha256": meta["sha256"], "source": source,
+              "status": "unverifiable", "matched_lines": None}
+    pattern = _quote_pattern(quote)
+    if pattern is None or extracted is None:
+        return result
+    lines, file_format, sections, cells = extracted
+    source = source.strip()
+    if source.startswith(meta["name"]):
+        source = source[len(meta["name"]):].strip()
+    start, stop = 1, len(lines)
+    is_located = False
+    supported = True
+    line_match = _CITATION_LINE.search(source)
+    if page := (_CITATION_PAGE.search(source) if file_format != "xlsx" else None):
+        page_number = int(page[1] or page[2])
+        matching = [i for i, section in enumerate(sections) if section[2] == page_number]
+        if len(matching) == 1:
+            index = matching[0]
+            start = sections[index][0] + 1
+            stop = sections[index + 1][0] - 1 if index + 1 < len(sections) else len(lines)
+            is_located = True
+        else:
+            supported = False
+    if line_match:
+        first = int(line_match[1] or line_match[3])
+        last = int(line_match[2] or first)
+        supported = supported and start <= first <= last <= stop
+        start, stop = first, last
+        is_located = True
+
+    match = None
+    if file_format == "xlsx":
+        if cell := _CITATION_CELL.fullmatch(source):
+            sheet = cell["sheet"].strip()
+            if sheet.startswith("'") and sheet.endswith("'"):
+                sheet = sheet[1:-1].replace("''", "'")
+            coordinate = (sheet, cell["cell"].replace("$", "").upper())
+            values = cells.get(coordinate, [])
+            if len(values) == 1 and pattern.search(" ".join(values[0][1].split())):
+                return {**result, "status": "matched", "matched_lines": [values[0][0], values[0][0]]}
+            is_located, supported = True, False
+        # Match cells independently. Joining displays can falsely cite a neighbouring cell.
+        other = None
+        for values in cells.values():
+            for number, value in values:
+                if pattern.search(" ".join(value.split())):
+                    other = other or [number, number]
+                    if is_located and supported and start <= number <= stop:
+                        return {**result, "status": "matched", "matched_lines": [number, number]}
+    else:
+        other = None
+        if is_located and supported:
+            match = _quote_lines(lines, pattern, start, stop)
+        if not match:
+            other = _quote_lines(lines, pattern, 1, len(lines))
+    if match:
+        return {**result, "status": "matched", "matched_lines": match}
+    if other:
+        return {**result, "status": "elsewhere" if is_located else "unverifiable", "matched_lines": other}
+    return {**result, "status": "not_found"}
 
 
 def read_page(meta, content, start_line=1, limit=80, query=None):

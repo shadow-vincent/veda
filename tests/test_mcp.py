@@ -22,6 +22,8 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from veda_content import MAX_FILE_BYTES
+from veda_auth import create_token
+from veda_store import Store
 from veda_vault import bootstrap_vault, vault_info
 
 
@@ -50,10 +52,16 @@ EXPECTED_TOOLS = {
     "veda_delivery_reviews",
     "veda_record_revisions",
     "veda_export_handoff",
+    "veda_export_context_pack",
     "veda_propose_update",
+    "veda_prepare_packet",
     "veda_manage_proposal",
     "veda_capture",
     "veda_search",
+    "veda_propose_profile",
+    "veda_search_foundation",
+    "veda_save_foundation",
+    "veda_reuse_foundation",
     "veda_check_conflict",
     "veda_submit_outcome",
 }
@@ -105,6 +113,51 @@ class McpStdioSmokeTest(unittest.TestCase):
     def test_initialize_list_and_call(self) -> None:
         with tempfile.TemporaryDirectory(prefix="veda-mcp-test-") as data_dir:
             asyncio.run(self._exercise(data_dir))
+
+    def test_recheck_superseded_evidence_requires_identified_human(self) -> None:
+        async def validate(data_dir):
+            store = Store(data_dir)
+            project = store.create_project("Test evidence review")
+            pid = project["id"]
+            old = store.save_asset(pid, project["version"], "old", "source.md", b"rule one", [])
+            record = store.save_record(pid, old["version"], "initial", {
+                "title": "Rule", "body": "rule one", "source_type": "original",
+                "confirmation": "original", "source_asset_id": old["id"], "source": "L1", "quote": "rule one",
+            })
+            new = store.save_asset(pid, record["version"], "new", "source.md", b"rule two", [],
+                                   replaces_asset_id=old["id"])
+            patch = {"id": record["id"], "body": "rule two", "confirmation": "original",
+                     "source_asset_id": new["id"], "source": "L1", "quote": "rule two"}
+            call = {"project_id": pid, "expected_version": new["version"], "request_id": "recheck", "record": patch}
+
+            parameters = StdioServerParameters(
+                command=COMMAND[0], args=COMMAND[1:], cwd=ROOT, env=_test_environment(data_dir),
+            )
+            async with stdio_client(parameters) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    denied = await session.call_tool("veda_save_record", call)
+                    self.assertTrue(denied.is_error)
+                    self.assertIn("人工复核确认", denied.content[0].text)
+            token = create_token(store, name="Test reviewer", actor_type="human",
+                                 role="write", allowed_projects=[pid])["token"]
+            async with _http_server(_test_environment(data_dir)) as url:
+                async with (
+                    httpx2.AsyncClient() as http,
+                    Client(streamable_http_client(url, http_client=http), mode="auto") as anonymous,
+                ):
+                    denied = await anonymous.call_tool("veda_save_record", call)
+                    self.assertTrue(denied.is_error)
+                async with (
+                    httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+                    Client(streamable_http_client(url, http_client=http), mode="auto") as human,
+                ):
+                    approved = await human.call_tool("veda_save_record", call)
+                    self.assertFalse(approved.is_error, approved.content)
+            self.assertFalse(store.context(pid)["records"][0].get("evidence_stale"))
+
+        with tempfile.TemporaryDirectory(prefix="veda-mcp-review-test-") as data_dir:
+            asyncio.run(validate(data_dir))
 
     async def _exercise(self, data_dir: str) -> None:
         parameters = StdioServerParameters(

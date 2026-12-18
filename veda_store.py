@@ -17,11 +17,12 @@ import sqlite3
 import uuid
 from collections import defaultdict
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Iterable, Optional
 from unicodedata import normalize
 
 from veda_auth import ensure_auth_schema, principal
+from veda_evidence import asset_replacements, check_fields, expose_record_evidence, validate_recheck, valid_check_result
 from veda_handoff import HandoffMixin
 from veda_reviews import ReviewMixin
 from veda_vault import DATABASE_NAME, SCHEMA_VERSION, VaultError, _resolve_vault
@@ -33,6 +34,18 @@ class StoreError(Exception):
     def __init__(self, message: str, status: int = 400):
         self.status = int(status)
         super().__init__(message)
+
+
+def business_date(as_of: str | None = None) -> str:
+    """Resolve an explicit business day, or use the service's local calendar."""
+    if as_of is None:
+        return date.today().isoformat()
+    if not isinstance(as_of, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of.strip()):
+        raise StoreError("as_of 需为 YYYY-MM-DD 业务日期格式。")
+    try:
+        return date.fromisoformat(as_of.strip()).isoformat()
+    except ValueError as error:
+        raise StoreError("as_of 不是有效的日历日期。") from error
 
 
 class Store(HandoffMixin, ReviewMixin):
@@ -71,12 +84,15 @@ class Store(HandoffMixin, ReviewMixin):
         "source_asset_id",
         "scope_decisions",
         "effective_from",
+        "verification_check",
+        "check_result",
     )
     # ``revision`` is accepted on input so callers can pass a record returned
     # by ``context`` back to ``save_record``.  The store ignores its value and
     # assigns the next revision inside the write transaction.
     _RECORD_INPUT_FIELDS = set(_RECORD_FIELDS) | {
         "memory_type", "source_event_id", "sensitivity", "disputed_by", "outcome_refs",
+        "evidence_stale", "stale_evidence", "foundation_ref",
     }
     _KINDS = {"note", "trial", "draft", "adopted", "rejected", "open"}
     _SOURCE_TYPES = {"user_direct", "user_reported", "original", "inferred"}
@@ -334,12 +350,17 @@ class Store(HandoffMixin, ReviewMixin):
         finally:
             conn.close()
 
-    def context(self, project_id: str, include_history: bool = True) -> dict[str, Any]:
+    def context(self, project_id: str, include_history: bool = True, *,
+                include_business: bool = False, as_of: str | None = None) -> dict[str, Any]:
         project_id = self._project_id(project_id)
         if not isinstance(include_history, bool):
             raise StoreError("include_history 必须是布尔值")
         with self._read_transaction() as conn:
             context = self._project_material(conn, project_id)
+            if include_business or as_of is not None:
+                day = business_date(as_of)
+                context["as_of"] = day
+                context["business_records"] = self._business_records(conn, project_id, day, context["records"])
             history_rows = []
             if include_history:
                 history_rows = conn.execute(
@@ -356,23 +377,35 @@ class Store(HandoffMixin, ReviewMixin):
 
         return self._knowledge_snapshot(project_id, include_checkpoint=False)
 
-    def task_snapshot(self, project_id: str) -> dict[str, Any]:
+    def task_snapshot(self, project_id: str, *, as_of: str | None = None,
+                      portable_history: bool = False) -> dict[str, Any]:
         """Read knowledge and the latest checkpoint in the same transaction."""
 
-        return self._knowledge_snapshot(project_id, include_checkpoint=True)
+        return self._knowledge_snapshot(project_id, include_checkpoint=True, as_of=as_of,
+                                        portable_history=portable_history)
 
-    def _knowledge_snapshot(self, project_id: str, *, include_checkpoint: bool) -> dict[str, Any]:
+    def _knowledge_snapshot(self, project_id: str, *, include_checkpoint: bool,
+                            as_of: str | None = None, portable_history: bool = False) -> dict[str, Any]:
         project_id = self._project_id(project_id)
         with self._read_transaction() as conn:
             material = self._project_material(conn, project_id)
+            day = business_date(as_of) if include_checkpoint else None
+            business_records = self._business_records(conn, project_id, day, material["records"]) if day else []
             methods = {
                 row["record_id"]: self._method_from_row(row)
                 for row in conn.execute(
                     "SELECT * FROM record_methods WHERE project_id = ?", (project_id,)
                 )
             }
+            replacements = asset_replacements(conn, project_id)
+            for record_id, method in methods.items():
+                row = self._record_revision_row(conn, project_id, record_id, method["record_revision"])
+                if row is not None:
+                    evidence = expose_record_evidence(conn, project_id, self._record_from_row(row), replacements)
+                    if evidence.get("evidence_stale"):
+                        method.update(evidence_stale=True, stale_evidence=evidence["stale_evidence"])
             related_record_ids = defaultdict(set)
-            for record in material["records"]:
+            for record in (*material["records"], *business_records):
                 if record["source_asset_id"] is not None:
                     related_record_ids[record["source_asset_id"]].add(record["id"])
                 for decision in record.get("scope_decisions", {}).values():
@@ -387,21 +420,23 @@ class Store(HandoffMixin, ReviewMixin):
                 for record_id in record_ids:
                     assets_by_record[record_id].append(asset)
 
-            items = []
-            for record in material["records"]:
+            def item_for(record):
                 method = methods.get(record["id"])
-                items.append(
-                    {
-                        "record": record,
-                        "assets": assets_by_record[record["id"]],
-                        "method": method,
-                        "method_current": (
-                            method is not None and method["record_revision"] == record["revision"]
-                        ),
-                    }
-                )
+                return {
+                    "record": record,
+                    "assets": assets_by_record[record["id"]],
+                    "method": method,
+                    "method_current": method is not None and method["record_revision"] == record["revision"]
+                    and "latest_revision" not in record and not method.get("evidence_stale"),
+                }
+
+            items = [item_for(record) for record in material["records"]]
             snapshot = {"project": material["project"], "items": items}
             if include_checkpoint:
+                snapshot["business_as_of"] = day
+                snapshot["business_items"] = [item_for(record) for record in business_records]
+                if portable_history:
+                    snapshot["portable_records"] = self._portable_records(conn, project_id, day, business_records, replacements)
                 checkpoint = self._latest_checkpoint(conn, project_id)
                 asset_ids = checkpoint["asset_ids"] if checkpoint is not None else []
                 assets = {asset["id"]: asset for asset in material["assets"]}
@@ -509,6 +544,7 @@ class Store(HandoffMixin, ReviewMixin):
         if not isinstance(record, dict):
             raise StoreError("record 必须是对象")
         self._validate_record_keys(record)
+        self._reject_agent_confirmation(record)
         payload_hash = self._payload_hash(
             {
                 "op": "save_record",
@@ -530,8 +566,8 @@ class Store(HandoffMixin, ReviewMixin):
             if action == "stale":
                 project = value
                 normalized = self._normalize_record(conn, project_id, record)
-                self._validate_record_evidence(conn, project_id, normalized)
                 current = self._current_record_row(conn, project_id, normalized["id"])
+                self._validate_record_evidence(conn, project_id, normalized, self._record_from_row(current) if current else None)
                 normalized["revision"] = (
                     int(current["revision"]) + 1 if current is not None else 1
                 )
@@ -555,15 +591,15 @@ class Store(HandoffMixin, ReviewMixin):
 
             project = value
             normalized = self._normalize_record(conn, project_id, record)
-            self._validate_record_evidence(conn, project_id, normalized)
             current = self._current_record_row(conn, project_id, normalized["id"])
+            before = self._record_from_row(current) if current is not None else None
+            self._validate_record_evidence(conn, project_id, normalized, before)
             if current is None:
                 revision = 1
                 normalized["revision"] = revision
                 before = None
                 summary = f"新增记录：{normalized['title'] or normalized['id']}"
             else:
-                before = self._record_from_row(current)
                 revision = int(current["revision"]) + 1
                 normalized["revision"] = revision
                 conn.execute(
@@ -578,6 +614,9 @@ class Store(HandoffMixin, ReviewMixin):
             affected = self._invalidate_affected_deliveries(conn, project_id, before, normalized) if before else []
             self._fts_sync_record(conn, project_id, normalized["id"])
             response = dict(normalized)
+            if "scope_decisions" in normalized:
+                response["scope_decisions"] = {key: dict(scope) for key, scope in normalized["scope_decisions"].items()}
+            expose_record_evidence(conn, project_id, response, asset_replacements(conn, project_id))
             response["version"] = new_version
             details = {"revision": revision}
             if affected:
@@ -769,6 +808,10 @@ class Store(HandoffMixin, ReviewMixin):
                 or method["record_revision"] != source_revision
             ):
                 message = "来源提炼方法已变更或撤回，请重新读取。"
+            elif expose_record_evidence(
+                    conn, source_project_id, self._record_from_row(record), asset_replacements(conn, source_project_id),
+            ).get("evidence_stale"):
+                message = "来源方法的依据原件已更新，请先复核并更新方法。"
 
             if message is not None:
                 self._store_conflict(
@@ -812,6 +855,8 @@ class Store(HandoffMixin, ReviewMixin):
         content: bytes,
         record_ids: list[str],
         location: str = "",
+        *,
+        replaces_asset_id: str | None = None,
     ) -> dict[str, Any]:
         project_id = self._project_id(project_id)
         expected_version = self._version(expected_version)
@@ -820,6 +865,10 @@ class Store(HandoffMixin, ReviewMixin):
         content = self._content(content)
         location = self._text(location, "location", self._LOCATION_LIMIT)
         record_ids = self._id_list(record_ids, "record_ids")
+        replacement = {}
+        if replaces_asset_id is not None:
+            replaces_asset_id = self._entity_id(replaces_asset_id, "replaces_asset_id")
+            replacement["replaces_asset_id"] = replaces_asset_id
         digest = hashlib.sha256(content).hexdigest()
         payload_hash = self._payload_hash(
             {
@@ -832,6 +881,7 @@ class Store(HandoffMixin, ReviewMixin):
                 "size": len(content),
                 "record_ids": record_ids,
                 "location": location,
+                **replacement,
             }
         )
 
@@ -845,6 +895,12 @@ class Store(HandoffMixin, ReviewMixin):
                 conn.rollback()
                 return value
 
+            if replaces_asset_id is not None:
+                previous_asset = self._asset_row(conn, project_id, replaces_asset_id)
+                if replaces_asset_id in asset_replacements(conn, project_id):
+                    raise StoreError("该原件已有替代版本，请选择最新版本继续修订。", 409)
+                if previous_asset["sha256"] == digest:
+                    raise StoreError("替代原件应包含与旧版不同的固定内容。", 409)
             refs = self._record_refs(conn, project_id, record_ids)
             if action == "stale":
                 project = value
@@ -854,6 +910,7 @@ class Store(HandoffMixin, ReviewMixin):
                     "size": len(content),
                     "location": location,
                     "record_refs": refs,
+                    **replacement,
                 }
                 message = self._stale_message(project["version"], expected_version)
                 conflict_id = "asset-proposal-" + uuid.uuid4().hex
@@ -890,8 +947,8 @@ class Store(HandoffMixin, ReviewMixin):
             conn.execute(
                 "INSERT INTO assets("
                 "project_id, id, name, sha256, size, location, record_refs_json, "
-                "needs_review, created_version, created_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                "needs_review, created_version, created_at, replaces_asset_id"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
                 (
                     project_id,
                     asset_id,
@@ -902,6 +959,7 @@ class Store(HandoffMixin, ReviewMixin):
                     self._json(refs),
                     new_version,
                     now,
+                    replaces_asset_id,
                 ),
             )
             self._add_file_impacts(conn, project_id, asset_id, refs, new_version, now)
@@ -918,6 +976,7 @@ class Store(HandoffMixin, ReviewMixin):
                 "needs_review": False,
                 "created_version": new_version,
                 "created_at": now,
+                **replacement,
             }
             response = dict(meta)
             response["version"] = new_version
@@ -1105,6 +1164,7 @@ class Store(HandoffMixin, ReviewMixin):
 
     @classmethod
     def _ensure_schema(cls, conn: sqlite3.Connection, db_path: os.PathLike[str]) -> None:
+        foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
         try:
             version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if version > cls._SCHEMA_VERSION:
@@ -1114,6 +1174,7 @@ class Store(HandoffMixin, ReviewMixin):
             # The fast path above means normal MCP calls do not repeatedly
             # acquire a write lock.  The second read handles two processes
             # opening a brand-new data directory at the same time.
+            conn.execute("PRAGMA foreign_keys = OFF")
             conn.execute("BEGIN IMMEDIATE")
             version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if version > cls._SCHEMA_VERSION:
@@ -1135,30 +1196,42 @@ class Store(HandoffMixin, ReviewMixin):
                         conn.execute(statement)
             cls._migrate_legacy_impacts(conn)
             ensure_auth_schema(conn)
-            from veda_capture import ensure_capture_schema
+            from veda_capture import ensure_capture_schema, migrate_return_source
             from veda_core import ensure_core_schema
+            from veda_evidence import ensure_evidence_schema
             from veda_embeddings import ensure_embedding_schema
             from veda_jobs import ensure_jobs_schema
             from veda_memory import ensure_memory_schema
             from veda_profiles import ensure_profile_schema
 
             ensure_memory_schema(conn)
+            ensure_evidence_schema(conn)
             ensure_profile_schema(conn)
+            from veda_foundation import ensure_foundation_schema
+            ensure_foundation_schema(conn)
+            if cls._SCHEMA_VERSION >= 6:
+                migrate_return_source(conn)
             ensure_capture_schema(conn)
             ensure_core_schema(conn)
             ensure_embedding_schema(conn)
             ensure_jobs_schema(conn)
             try:
+                missing_index = not cls._fts_table_exists(conn)
                 conn.execute(cls._FTS_SCHEMA)
-                cls._fts_rebuild(conn)
+                if version < 4 or missing_index:
+                    cls._fts_rebuild(conn)
             except sqlite3.OperationalError:
                 pass
+            if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise VaultError(f"Veda 库迁移发现失效的外键：{db_path}。")
             conn.execute(f"PRAGMA user_version = {cls._SCHEMA_VERSION}")
             conn.commit()
         except Exception:
             if conn.in_transaction:
                 conn.rollback()
             raise
+        finally:
+            conn.execute(f"PRAGMA foreign_keys = {foreign_keys}")
 
     # ------------------------------------------------------------------
     # Reconstructible SQLite FTS5 search index
@@ -1547,6 +1620,7 @@ class Store(HandoffMixin, ReviewMixin):
     def _normalize_record(
         cls, conn: sqlite3.Connection, project_id: str, supplied: dict[str, Any]
     ) -> dict[str, Any]:
+        cls._reject_agent_confirmation(supplied)
         if "revision" in supplied and (
             isinstance(supplied["revision"], bool)
             or not isinstance(supplied["revision"], int)
@@ -1577,9 +1651,14 @@ class Store(HandoffMixin, ReviewMixin):
         else:
             base = dict(previous)
         for key, value in supplied.items():
-            if key in ("id", "scope_decisions", "effective_from", "disputed_by", "outcome_refs"):
+            if key in ("id", "scope_decisions", "effective_from", "disputed_by", "outcome_refs",
+                       "evidence_stale", "stale_evidence", "foundation_ref", "verification_check", "check_result"):
                 continue
             base[key] = value
+        for field in ("verification_check", "check_result"):
+            if field in supplied:
+                base.pop(field, None)
+        base.update(check_fields(cls, supplied))
         if "effective_from" in supplied:
             raw_date = supplied["effective_from"]
             if raw_date is None or raw_date == "":
@@ -1644,7 +1723,10 @@ class Store(HandoffMixin, ReviewMixin):
         base.pop("revision", None)
         if not (base["title"].strip() or base["body"].strip()):
             raise StoreError("空记录不会保存")
+        if not valid_check_result(previous, base, supplied):
+            base.pop("check_result", None)
         cls._validate_confirmation_change(previous, base, supplied)
+        validate_recheck(conn, project_id, previous, base, supplied)
         return base
 
     @staticmethod
@@ -1674,6 +1756,8 @@ class Store(HandoffMixin, ReviewMixin):
             "disputed_by",
             "sensitivity",
             "outcome_refs_json",
+            "verification_check",
+            "check_result",
         )
 
     def _record_values(
@@ -1704,6 +1788,8 @@ class Store(HandoffMixin, ReviewMixin):
             record.get("disputed_by"),
             record.get("sensitivity", "internal"),
             self._json(record.get("outcome_refs", [])),
+            record.get("verification_check"),
+            record.get("check_result"),
         )
 
     def _insert_record(
@@ -1731,16 +1817,24 @@ class Store(HandoffMixin, ReviewMixin):
                 (project_id, record["id"], record["revision"], record["effective_from"]),
             )
 
-    def _validate_record_evidence(
-        self, conn: sqlite3.Connection, project_id: str, record: dict[str, Any]
-    ) -> None:
-        self._validate_evidence_source(conn, project_id, record)
-        for decision in record.get("scope_decisions", {}).values():
-            self._validate_evidence_source(conn, project_id, decision)
+    @staticmethod
+    def _reject_agent_confirmation(record):
+        if principal().actor_type != "agent":
+            return
+        scopes = record.get("scope_decisions")
+        cases = (record, *(scopes.values() if isinstance(scopes, dict) else ()))
+        if any(isinstance(case, dict) and case.get("confirmation") in ("reported", "original") for case in cases):
+            raise StoreError("助手不能直接写入人工确认。请用 veda_propose_update 提交候选，交由人工复核确认。", 403)
+
+    def _validate_record_evidence(self, conn, project_id, record, previous=None):
+        self._validate_evidence_source(conn, project_id, record, previous)
+        prior_scopes = (previous or {}).get("scope_decisions", {})
+        for key, decision in record.get("scope_decisions", {}).items():
+            self._validate_evidence_source(conn, project_id, decision, prior_scopes.get(key))
 
     @staticmethod
     def _validate_evidence_source(
-        conn: sqlite3.Connection, project_id: str, record: dict[str, Any]
+        conn: sqlite3.Connection, project_id: str, record: dict[str, Any], previous=None,
     ) -> None:
         source_asset_id = record.get("source_asset_id")
         if source_asset_id is not None:
@@ -1750,14 +1844,26 @@ class Store(HandoffMixin, ReviewMixin):
             ).fetchone()
             if row is None:
                 raise StoreError("source_asset_id 不属于当前项目", 404)
-        if record["source_type"] == "original":
-            if source_asset_id is None or not record["source"].strip() or not record["quote"].strip():
-                raise StoreError("original 证据必须关联项目快照并填写出处")
-        if record["confirmation"] == "original":
-            if record["source_type"] != "original":
+        if record["source_type"] != "original":
+            if record["confirmation"] == "original":
                 raise StoreError("转述或推断不能伪造 original 确认")
-            if source_asset_id is None or not record["source"].strip() or not record["quote"].strip():
-                raise StoreError("original 确认必须关联项目快照并填写出处")
+            return
+        if source_asset_id is None or not record["source"].strip() or not record["quote"].strip():
+            raise StoreError("original 证据必须关联项目快照并填写出处")
+        fields = ("source_type", "source_asset_id", "source", "quote", "confirmation", "body", "scope", "kind", "effective_from")
+        if previous is not None and all(previous.get(field) == record.get(field) for field in fields):
+            return
+        from veda_content import extract_citation_text, verify_asset_quote
+
+        asset = conn.execute("""
+            SELECT a.id, a.name, a.sha256, b.content FROM assets AS a JOIN blobs AS b USING (sha256)
+            WHERE a.project_id = ? AND a.id = ?
+            """, (project_id, source_asset_id)).fetchone()
+        if asset is None:
+            raise StoreError("固定原件字节缺失。", 500)
+        extracted = extract_citation_text(asset, asset["content"])
+        if extracted is not None and verify_asset_quote(asset, extracted, record["source"], record["quote"])["status"] != "matched":
+            raise StoreError("引文未在可读原件的指定位置匹配，请核对逐字引文和位置。", 422)
 
     # ------------------------------------------------------------------
     # DB row conversion and history
@@ -1771,16 +1877,115 @@ class Store(HandoffMixin, ReviewMixin):
         project = self._project_row(conn, project_id)
         if project is None:
             raise StoreError("项目不存在", 404)
-        records = conn.execute(
+        replacements = asset_replacements(conn, project_id)
+        records = [expose_record_evidence(conn, project_id, self._record_from_row(row), replacements)
+                   for row in conn.execute(
             self._RECORD_SELECT + " WHERE r.project_id = ? AND r.is_current = 1 ORDER BY r.created_at, r.id",
             (project_id,),
+        )]
+        stale_delivery_ids = (
+            {impact["asset_id"] for impact in self._delivery_impacts(conn, project_id) if impact.get("evidence_stale")}
+            if replacements or any(record.get("evidence_stale") for record in records) else set()
         )
-        assets = conn.execute("SELECT * FROM assets WHERE project_id = ? ORDER BY created_at, id", (project_id,))
+        assets = [self._asset_from_row(row) for row in conn.execute(
+            "SELECT * FROM assets WHERE project_id = ? ORDER BY created_at, id", (project_id,),
+        )]
+        for asset in assets:
+            if asset["id"] in replacements:
+                asset["replaced_by_asset_id"] = replacements[asset["id"]]
+            if asset["id"] in stale_delivery_ids:
+                asset["needs_review"] = True
         return {
             "project": {field: project[field] for field in ("id", "name", "goal", "version")},
-            "records": [self._record_from_row(row) for row in records],
-            "assets": [self._asset_from_row(row) for row in assets],
+            "records": records,
+            "assets": assets,
         }
+
+    @staticmethod
+    def _business_record(record: dict[str, Any], day: str) -> dict[str, Any]:
+        start = record.get("effective_from")
+        if start and start > day:
+            status = "future"
+        elif record["kind"] == "adopted":
+            status = "active"
+        elif record["kind"] == "rejected":
+            status = "withdrawn"
+        elif record["kind"] in ("draft", "open", "trial"):
+            status = "pending"
+        else:
+            status = "recorded"
+        return {**record, "time_status": status}
+
+    def _business_records(
+        self, conn: sqlite3.Connection, project_id: str, day: str,
+        latest_records: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the operative revision and, when different, the latest edit.
+
+        Read revision history only when the head is scheduled or has no operative
+        decision. The latest applicable rejection stops fallback to older rules.
+        """
+        replacements = asset_replacements(conn, project_id)
+        if latest_records is None:
+            latest_records = [expose_record_evidence(conn, project_id, self._record_from_row(row), replacements)
+                              for row in conn.execute(
+                self._RECORD_SELECT + " WHERE r.project_id = ? AND r.is_current = 1 ORDER BY r.created_at, r.id",
+                (project_id,),
+            )]
+        result = []
+        for latest in latest_records:
+            head = self._business_record(latest, day)
+            if head["time_status"] not in ("active", "withdrawn") and latest["revision"] > 1:
+                row = conn.execute(
+                    self._RECORD_SELECT
+                    + " WHERE r.project_id = ? AND r.id = ? AND r.revision < ?"
+                    + " AND r.kind IN ('adopted', 'rejected')"
+                    + " AND (e.effective_from IS NULL OR e.effective_from <= ?)"
+                    + " ORDER BY r.revision DESC LIMIT 1",
+                    (project_id, latest["id"], latest["revision"], day),
+                ).fetchone()
+                if row is not None:
+                    operative = expose_record_evidence(conn, project_id, self._record_from_row(row), replacements)
+                    head = {**self._business_record(operative, day), "latest_revision": head}
+            result.append(head)
+        return result
+
+    @classmethod
+    def _portable_records(cls, conn, project_id, day, business_records, replacements):
+        """Retain the operative decision, eligible working notes and scheduled edits."""
+        result = {}
+        future_heads = {}
+        for business in business_records:
+            for record in (business, business.get("latest_revision")):
+                if record is None:
+                    continue
+                key = record["id"], record["revision"]
+                result[key] = record
+                if record["time_status"] == "future":
+                    future_heads[record["id"]] = record["revision"]
+        for record_id, head_revision in future_heads.items():
+            rows = conn.execute(cls._RECORD_SELECT + " WHERE r.project_id=? AND r.id=?"
+                                " AND r.revision<? ORDER BY r.revision DESC", (project_id, record_id, head_revision))
+            for row in rows:
+                revision = cls._business_record(cls._record_from_row(row), day)
+                key = record_id, revision["revision"]
+                if key not in result:
+                    result[key] = expose_record_evidence(conn, project_id, revision, replacements)
+                if revision["time_status"] != "future":
+                    break
+        return list(result.values())
+
+    @classmethod
+    def _business_text_score(cls, record: dict[str, Any], terms: Iterable[str]) -> float:
+        """Match exact normalized lexical tokens against the selected revision."""
+        tokens = set(cls._fts_tokenize(*terms).split())
+        scoped = record.get("scope_decisions", {})
+        return sum(weight * len(tokens.intersection(cls._fts_tokenize(*fields).split())) for weight, fields in (
+            (5, (record["title"],)),
+            (3, (record["scope"], *scoped, *(scope["scope"] for scope in scoped.values()))),
+            (2, (record["body"], record["quote"], *(scope["body"] for scope in scoped.values()))),
+            (1, (record["source"], record["reason"], record["revisit"])),
+        ))
 
     def _latest_checkpoint(
         self, conn: sqlite3.Connection, project_id: str, *, formal: bool = False,
@@ -1863,6 +2068,9 @@ class Store(HandoffMixin, ReviewMixin):
                 record[field] = row[field]
         if "outcome_refs_json" in columns and row["outcome_refs_json"] != "[]":
             record["outcome_refs"] = json.loads(row["outcome_refs_json"])
+        for field in ("verification_check", "check_result"):
+            if field in columns and row[field]:
+                record[field] = row[field]
         return record
 
     @classmethod
@@ -1877,6 +2085,8 @@ class Store(HandoffMixin, ReviewMixin):
             "needs_review": bool(row["needs_review"]),
             "created_version": row["created_version"],
             "created_at": row["created_at"],
+            **({"replaces_asset_id": row["replaces_asset_id"]}
+               if "replaces_asset_id" in row.keys() and row["replaces_asset_id"] is not None else {}),
         }
 
     @classmethod

@@ -169,16 +169,42 @@ def test_embedding_filters_first_by_project_and_current_revision_and_falls_back(
         ])] == [records[1]["id"], records[0]["id"]]
         assert all(data["model"] == "bge-m3:latest" for _, data in requests)
         monkeypatch.setenv("VEDA_EMBED_URL", url + "/redirect")
-        assert embeddings.nearest(store, "search", [authorized["id"]]) is None
+        diagnostic = {}
+        assert embeddings.nearest(store, "search", [authorized["id"]], diagnostics=diagnostic) is None
+        assert diagnostic["status"] == "unavailable"
         assert requests[-1][0] == "/redirect"
 
         store.save_record(authorized["id"], 2, "edit", {"id": records[0]["id"], "body": "New unindexed revision"})
         reads = len(requests)
-        assert embeddings.nearest(store, "search", [authorized["id"]]) == []
+        assert embeddings.nearest(store, "search", [authorized["id"]], diagnostics=diagnostic) == []
+        assert diagnostic["status"] == "no_vectors"
         assert len(requests) == reads
     monkeypatch.setenv("VEDA_EMBED_URL", url + "/api/embeddings")
-    assert embeddings.nearest(store, "search", [restricted["id"]]) is None
+    diagnostic = {}
+    assert embeddings.nearest(store, "search", [restricted["id"]], diagnostics=diagnostic) is None
+    assert diagnostic["status"] == "unavailable"
     monkeypatch.setenv("VEDA_EMBED_URL", "https://example.invalid/api/embeddings")
-    assert embeddings.nearest(store, "search", [restricted["id"]]) is None
+    assert embeddings.nearest(store, "search", [restricted["id"]], diagnostics=diagnostic) is None
+    assert diagnostic["status"] == "unavailable"
     monkeypatch.setenv("VEDA_EMBED_URL", "off")
-    assert embeddings.nearest(store, "search", [restricted["id"]]) is None
+    assert embeddings.nearest(store, "search", [restricted["id"]], diagnostics=diagnostic) is None
+    assert diagnostic["status"] == "disabled"
+
+
+def test_cold_query_and_noise_filter(store, monkeypatch):
+    from veda_memory import search
+    monkeypatch.setenv("VEDA_EMBED_URL", embeddings.DEFAULT_URL)
+    monkeypatch.setenv("VEDA_EMBED_MODEL", "bge-m3:latest")
+    pid = store.create_project("演练")["id"]
+    record = store.save_record(pid, 1, "a", {"title": "审批节点", "body": "采购走主管复核"})
+    def fake_embed(text, model, *, timeout):
+        assert timeout > 1
+        return (0.28, 0.96) if "星云" in text else (1., 0.)
+    monkeypatch.setattr(embeddings, "_embed", fake_embed)
+    embeddings.index_record(store, {"project_id": pid, "record_id": record["id"]})
+    noise = search(store, "星云", pid)
+    assert noise["results"] == [] and noise["degrade_reason"] == "below_threshold"
+    assert noise["retrieval_mode"] == "fts5" and noise["latency_ms"] >= 0
+    query = search(store, "谁来授权", pid)
+    assert query["retrieval_mode"] == "hybrid" and query["degrade_reason"] is None
+    assert query["results"][0]["record"]["id"] == record["id"]

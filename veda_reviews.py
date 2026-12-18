@@ -7,6 +7,10 @@ import json
 import sqlite3
 import uuid
 
+from veda_evidence import (
+    asset_replacements, check_fields, expose_record_evidence, latest_replacement, mark_stale, valid_check_result,
+)
+
 
 class ReviewMixin:
     _REVIEW_SCHEMA = """
@@ -131,6 +135,11 @@ class ReviewMixin:
             for row in rows:
                 record = self._record_from_row(row)
                 changes, scope_changes = self._decision_changes(before, record)
+                if event_id := record.get("source_event_id"):
+                    from veda_conversation import source_event_origin
+
+                    if origin := source_event_origin(conn, project_id, event_id):
+                        record["origin"] = origin
                 revisions.append({
                     "record": record,
                     "changes": changes,
@@ -230,16 +239,22 @@ class ReviewMixin:
                 raise StoreError(f"复核应基于判断修订 {impact['required_revision']}", 409)
 
             previous = self._latest_review(conn, impact)
+            replacements = asset_replacements(conn, project_id)
+            if review["result"] == "passed" and (
+                self._impact_evidence(conn, project_id, impact, replacements)
+                or review["evidence_asset_id"] in replacements
+            ):
+                raise StoreError("请先复核判断依据，并用未被替代的固定原件登记通过结果。", 409)
             version = self._bump_project(conn, project_id, project["version"])
             review_id = uuid.uuid4().hex
             now = self._now()
             conn.execute(
                 "INSERT INTO delivery_review_results(project_id, id, impact_id, record_revision, result, "
-                "evidence_asset_id, evidence_location, conclusion, reviewer, created_version, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "evidence_asset_id, evidence_location, conclusion, reviewer, created_version, created_at, "
+                "verification_check, check_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (project_id, review_id, impact["id"], review["record_revision"], review["result"],
                  review["evidence_asset_id"], review["evidence_location"], review["conclusion"],
-                 review["reviewer"], version, now),
+                 review["reviewer"], version, now, review.get("verification_check"), review.get("check_result")),
             )
             result = self._review_from_row({**review, "id": review_id, "created_version": version,
                                             "created_at": now}, impact)
@@ -280,7 +295,7 @@ class ReviewMixin:
 
         required = {"impact_id", "record_revision", "result", "evidence_asset_id",
                     "evidence_location", "conclusion", "reviewer"}
-        if not isinstance(review, dict) or review.keys() != required:
+        if not isinstance(review, dict) or not required <= review.keys() <= required | {"verification_check", "check_result"}:
             raise StoreError("review 需提供 impact_id、record_revision、result、evidence_asset_id、"
                              "evidence_location、conclusion、reviewer")
         if review["result"] not in ("passed", "needs_changes"):
@@ -294,6 +309,7 @@ class ReviewMixin:
                                             self._LOCATION_LIMIT, allow_empty=False),
             "conclusion": self._text(review["conclusion"], "conclusion", self._TEXT_LIMIT, allow_empty=False),
             "reviewer": self._text(review["reviewer"], "reviewer", self._NAME_LIMIT, allow_empty=False),
+            **check_fields(self, review),
         }
 
     @classmethod
@@ -306,7 +322,11 @@ class ReviewMixin:
 
         if not isinstance(supplied, dict):
             raise StoreError("scope_decisions 必须是按范围键索引的对象")
-        fields = set(cls._RECORD_FIELDS) - {"id", "revision", "title", "scope_decisions"} | {"confirmed_by"}
+        extras = {"verification_check", "check_result"}
+        readonly = {"evidence_stale", "stale_evidence"}
+        fields = (set(cls._RECORD_FIELDS) - {
+            "id", "revision", "title", "scope_decisions", *extras,
+        }) | {"confirmed_by"}
         defaults = {field: "" for field in fields}
         defaults.update(kind="draft", confirmation="none", source_type="user_direct", source_asset_id=None)
         decisions = dict(previous)
@@ -316,15 +336,19 @@ class ReviewMixin:
             if key in supplied_keys:
                 raise StoreError("scope_decisions 包含重复的范围键")
             supplied_keys.add(key)
-            if not isinstance(patch, dict) or not patch or not patch.keys() <= fields:
+            if not isinstance(patch, dict) or not patch or not patch.keys() <= fields | extras | readonly:
                 raise StoreError(f"范围 {key} 的 scope_decisions 字段无效")
+            patch = {field: value for field, value in patch.items() if field not in readonly}
             old = decisions.get(key)
-            decision = (old or defaults) | patch
+            decision = (old or defaults) | {field: value for field, value in patch.items() if field not in extras}
+            for field in extras.intersection(patch):
+                decision.pop(field, None)
+            decision.update(check_fields(cls, patch))
             if patch.get("confirmation") == "none" and "confirmed_by" not in patch:
                 decision["confirmed_by"] = ""
             for field in fields - {"kind", "confirmation", "source_type", "source_asset_id"}:
                 decision[field] = cls._text(
-                    decision[field], f"scope_decisions.{field}",
+                    decision.get(field, defaults[field]), f"scope_decisions.{field}",
                     cls._NAME_LIMIT if field == "confirmed_by" else cls._TEXT_LIMIT,
                     allow_empty=field not in ("scope", "body"),
                 )
@@ -341,6 +365,8 @@ class ReviewMixin:
             ):
                 raise StoreError("范围确认需填写确认人、证据出处和原话")
             cls._validate_confirmation_change(old, decision, patch)
+            if not valid_check_result(old, decision, patch):
+                decision.pop("check_result", None)
             decisions[key] = decision
         return decisions
 
@@ -389,7 +415,10 @@ class ReviewMixin:
 
     @staticmethod
     def _affects_scope(changes, scope_changes, scope_key):
-        return bool(changes or (scope_key in scope_changes if scope_key else scope_changes))
+        if changes.keys() - {"check_result"}:
+            return True
+        relevant_scopes = [scope_changes.get(scope_key, {})] if scope_key else scope_changes.values()
+        return any(fields.keys() - {"check_result"} for fields in relevant_scopes)
 
     def _revision_rows(self, conn, project_id, record_id, at_least=1):
         return conn.execute(
@@ -421,10 +450,30 @@ class ReviewMixin:
 
     def _delivery_impacts(self, conn, project_id, asset_id=None, record_id=None, include_history=False):
         impacts = []
+        replacements = asset_replacements(conn, project_id)
         for row in self._impact_rows(conn, project_id, asset_id=asset_id, record_id=record_id):
             if row["superseded"] and not include_history:
                 continue
             view = self._impact_from_row(row, self._latest_review(conn, row))
+            record = self._record_revision_row(conn, project_id, row["record_id"], row["required_revision"])
+            evidence = self._record_from_row(record) if record is not None else None
+            if evidence is not None:
+                scope = evidence.get("scope_decisions", {}).get(row["scope_key"], {})
+                check = scope.get("verification_check") or evidence.get("verification_check")
+                if check:
+                    view["verification_check"] = check
+            current_review = view["latest_review"]
+            stale = self._impact_evidence(conn, project_id, row, replacements, record=evidence)
+            if current_review and current_review["evidence_asset_id"] in replacements:
+                review_source = current_review["evidence_asset_id"]
+                stale.append({
+                    "asset_id": review_source, "replacement_asset_id": latest_replacement(review_source, replacements),
+                    "source": "review",
+                })
+            if stale:
+                mark_stale(view, stale)
+                if view["status"] == "passed":
+                    view["status"] = "unchecked"
             if include_history:
                 history = conn.execute(
                     "SELECT * FROM delivery_review_results WHERE project_id = ? AND impact_id = ? "
@@ -433,6 +482,17 @@ class ReviewMixin:
                 view["review_history"] = [self._review_from_row(result, row) for result in history]
             impacts.append(view)
         return impacts
+
+    def _impact_evidence(self, conn, project_id, impact, replacements, *, record=None):
+        if record is None:
+            row = self._record_revision_row(conn, project_id, impact["record_id"], impact["required_revision"])
+            if row is None:
+                return []
+            record = self._record_from_row(row)
+        record = expose_record_evidence(conn, project_id, record, replacements)
+        scope_key = impact["scope_key"]
+        return [reason for reason in record.get("stale_evidence", ())
+                if not scope_key or reason.get("scope_key") in (None, scope_key)]
 
     def _latest_review(self, conn, impact):
         row = conn.execute(
@@ -467,6 +527,8 @@ class ReviewMixin:
             "asset_id": impact["asset_id"],
             "record_id": impact["record_id"],
             "location": {"kind": impact["location_kind"], "value": impact["location_value"]},
+            **{field: row[field] for field in ("verification_check", "check_result")
+               if field in row.keys() and row[field]},
         }
 
     def _refresh_asset_review_flag(self, conn, project_id, asset_id):

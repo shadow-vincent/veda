@@ -5,11 +5,12 @@ import {
   $, clear, closeAnyOverlay, closeDrawer, closeModal, handleOverlayKeys,
   node, recordSummary, setAppStatus, showToast, text
 } from './modules/dom.js';
-import { openGatewayTokens, openInbox } from './modules/gateway.js';
+import { openWorking, openFoundation, openGatewayTokens, openInbox } from './modules/gateway.js';
 import { openAssetUploadModal, renderAssets } from './modules/assets.js';
+import { openContextPack } from './modules/context-pack.js';
 import {
   checkedValues, openRecordDrawer, openRecordEditor, recordCheckboxes,
-  recordReference, renderKnowledge, renderRecordList
+  recordNeedsAttention, recordReference, renderKnowledge, renderRecordList
 } from './modules/records.js';
 import {
   openAgentSetup, openCheckpointEditor, openCoreDrawer, openNewProjectModal,
@@ -131,12 +132,18 @@ function renderProject() {
   renderProjectPicker();
   renderProjectHeader();
   renderHandoffActions();
-  renderProjectHealth();
   renderKnowledge();
 
-  const current = state.records.filter((record) => record.kind === 'adopted');
-  const open = state.records.filter((record) => ['open', 'trial', 'draft'].includes(record.kind));
-  const other = state.records.filter((record) => !['adopted', 'open', 'trial', 'draft'].includes(record.kind));
+  const current = state.businessRecords.filter((record) => record.time_status === 'active');
+  const recent = state.businessRecords.flatMap((record) => (
+    record.latest_revision ? [record, record.latest_revision] : [record]
+  ));
+  const open = recent.filter(recordNeedsAttention);
+  const upcoming = recent.filter((record) => record.time_status === 'future');
+  const other = recent.filter((record) => (
+    ['recorded', 'withdrawn'].includes(record.time_status) && !recordNeedsAttention(record)
+  ));
+  renderProjectHealth(open.length);
 
   // Summary counters & tab badges
   $('statCurrent').textContent = String(current.length);
@@ -152,11 +159,14 @@ function renderProject() {
 
   $('currentCount').textContent = `${current.length} 条`;
   $('openCount').textContent = `${open.length} 条`;
+  $('upcomingCount').textContent = `${upcoming.length} 条`;
+  $('upcomingSection').hidden = upcoming.length === 0;
   $('otherCount').textContent = `${other.length} 条`;
 
-  renderRecordList($('currentRecords'), current, '还没有标为“当前采用”的口径。点右上角「＋ 记一条口径」开始沉淀。');
-  renderRecordList($('overviewCurrentPreview'), current.slice(0, 5), '还没有已拍板的正式口径。');
-  renderRecordList($('openRecords'), open, '当前没有待确认、试行或候选记录，底账很干净。');
+  renderRecordList($('currentRecords'), current, '没有当前适用的口径。');
+  renderRecordList($('overviewCurrentPreview'), current.slice(0, 5), '没有当前适用的口径。');
+  renderRecordList($('openRecords'), open, '当前没有待确认、试行或候选记录。');
+  renderRecordList($('upcomingRecords'), upcoming, '没有未来生效的修订。');
   renderRecordList($('otherRecords'), other, '没有备注或已否决记录。');
 
   renderAssets();
@@ -240,6 +250,12 @@ async function loadProject(projectId, options = {}) {
     address.searchParams.set('project', projectId);
     window.history.replaceState(null, '', address);
     state.records = Array.isArray(data.records) ? data.records : [];
+    state.businessRecords = Array.isArray(data.business_records) ? data.business_records : [];
+    const heads = new Map(state.businessRecords.map((record) => [record.id, record.latest_revision || record]));
+    state.records = state.records.map((record) => ({
+      ...record,
+      time_status: heads.get(record.id)?.time_status,
+    }));
     state.assets = Array.isArray(data.assets) ? data.assets : [];
     state.checkpoint = data.checkpoint || null;
     state.handoffs = data.handoffs || [];
@@ -302,9 +318,13 @@ function wireEvents() {
 
   $('agentSetupButton').addEventListener('click', () => { closeToolsMenu(); openAgentSetup(); });
   $('exportProjectButton').addEventListener('click', () => { closeToolsMenu(); openProjectExport(); });
-  $('newRecordButton').addEventListener('click', () => openRecordEditor(null));
+  $('newRecordButton').addEventListener('click', () => { closeToolsMenu(); openRecordEditor(null); });
   $('taskContextButton').addEventListener('click', () => { closeToolsMenu(); openTaskContext(); });
+  $('contextPackButton').addEventListener('click', () => { closeToolsMenu(); openContextPack(); });
   $('corePanelButton').addEventListener('click', () => { closeToolsMenu(); openCoreDrawer(); });
+  $('attentionButton').addEventListener('click', () => { closeToolsMenu(); openReviewBoard(); });
+  $('workingButton').addEventListener('click', () => { closeToolsMenu(); openWorking(); });
+  $('foundationButton').addEventListener('click', () => { closeToolsMenu(); openFoundation(); });
   $('reviewBoardButton').addEventListener('click', () => { closeToolsMenu(); openReviewBoard(); });
   $('checkpointButton').addEventListener('click', () => { closeToolsMenu(); openCheckpointEditor(); });
   $('handoffDownload').addEventListener('click', closeToolsMenu);
@@ -372,4 +392,11 @@ function wireEvents() {
 }
 
 wireEvents();
-loadProjects(new URLSearchParams(window.location.search).get('project'));
+loadProjects(new URLSearchParams(window.location.search).get('project')).then(() => {
+  const url = new URL(location.href);
+  if (url.searchParams.has('working_model')) openWorking();
+  if (url.searchParams.has('foundation') && state.project) openFoundation();
+  url.searchParams.delete('working_model');
+  url.searchParams.delete('foundation');
+  history.replaceState(null,'',url);
+});

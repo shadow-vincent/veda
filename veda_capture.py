@@ -13,12 +13,15 @@ from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
 from veda_auth import principal, require_capture, require_project, require_write
+from veda_conversation import parse_markdown_transcript
 from veda_store import StoreError
 
 
 SOURCES = {"chatgpt_capture", "chatgpt_export", "grok", "manual", "agent"}
+EXTERNAL_RETURN = "external_agent_return"
 SENSITIVITIES = {"public", "internal", "confidential"}
 EVENT_STATUSES = {"inbox", "queued", "proposed", "triaged", "archived"}
+_PROCESSING_STATES = ("awaiting_host", "policy_blocked", "candidate_generated", "failed")
 MAX_IMPORT_BYTES = 16 * 1024 * 1024
 MAX_CAPTURE_CHARS = 100_000
 MAX_PAGE = 200
@@ -27,11 +30,10 @@ _IMPORT_MEMBER = re.compile(r"conversations(?:-\d+)?\.json", re.IGNORECASE)
 _BULLET = re.compile(r"^(?:[-*+] |\d+[.)] )(.+)$")
 
 
-def ensure_capture_schema(conn):
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS capture_events (
+_EVENT_SCHEMA = """
+        CREATE TABLE IF NOT EXISTS {table} (
             id TEXT PRIMARY KEY,
-            source TEXT NOT NULL CHECK (source IN ('chatgpt_capture','chatgpt_export','grok','manual','agent')),
+            source TEXT NOT NULL CHECK (source IN ('chatgpt_capture','chatgpt_export','grok','manual','agent','external_agent_return')),
             source_ref TEXT NOT NULL,
             idempotency_key TEXT NOT NULL,
             project_id TEXT REFERENCES projects(id),
@@ -44,7 +46,22 @@ def ensure_capture_schema(conn):
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE(source, idempotency_key)
-        )""")
+        )"""
+
+
+def migrate_return_source(conn):
+    old = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='capture_events'").fetchone()
+    if old is None or EXTERNAL_RETURN in old[0]:
+        return
+    # Keep the referenced table name stable while rebuilding the CHECK constraint.
+    conn.execute(_EVENT_SCHEMA.format(table="capture_events_v6"))
+    conn.execute("INSERT INTO capture_events_v6 SELECT * FROM capture_events")
+    conn.execute("DROP TABLE capture_events")
+    conn.execute("ALTER TABLE capture_events_v6 RENAME TO capture_events")
+
+
+def ensure_capture_schema(conn):
+    conn.execute(_EVENT_SCHEMA.format(table="capture_events"))
     conn.execute("""
         CREATE INDEX IF NOT EXISTS capture_by_project
             ON capture_events(project_id, status, created_at DESC, id DESC)""")
@@ -142,7 +159,8 @@ def _receipt(row, *, created):
     return {"event_id": row["id"], "project_id": row["project_id"], "status": row["status"], "created": created}
 
 
-def _insert_event(store, conn, *, source, text, idempotency_key, project_id, source_ref, sensitivity, metadata):
+def _insert_event(store, conn, *, source, text, idempotency_key, project_id, source_ref, sensitivity, metadata,
+                  queue=True):
     prior = conn.execute(
         "SELECT id, project_id, status FROM capture_events WHERE source = ? AND idempotency_key = ?",
         (source, idempotency_key),
@@ -166,8 +184,9 @@ def _insert_event(store, conn, *, source, text, idempotency_key, project_id, sou
     existing = conn.execute("""
         SELECT id, project_id, status FROM capture_events
         WHERE project_id IS ? AND sensitivity = ? AND content_blob_sha256 = ? AND status <> 'archived'
+          AND (? <> 'external_agent_return' OR source = 'external_agent_return')
         ORDER BY created_at, id LIMIT 1
-        """, (project_id, sensitivity, digest)).fetchone()
+        """, (project_id, sensitivity, digest, source)).fetchone()
     if existing is not None:
         conn.execute("""
             INSERT INTO capture_sources
@@ -182,7 +201,7 @@ def _insert_event(store, conn, *, source, text, idempotency_key, project_id, sou
         "INSERT INTO blobs(sha256, size, content) VALUES (?, ?, ?) ON CONFLICT(sha256) DO NOTHING",
         (digest, len(content), content),
     )
-    status = "inbox" if project_id is None else "queued"
+    status = "inbox" if project_id is None or source == EXTERNAL_RETURN or not queue else "queued"
     conn.execute("""
         INSERT INTO capture_events
             (id, source, source_ref, idempotency_key, project_id, actor_id, content_blob_sha256,
@@ -192,7 +211,7 @@ def _insert_event(store, conn, *, source, text, idempotency_key, project_id, sou
         (event_id, source, source_ref, idempotency_key, project_id, principal().actor_id, digest,
          text[:320], sensitivity, status, store._json(metadata), current_time, current_time),
     )
-    if project_id is not None:
+    if status == "queued":
         _queue(conn, event_id)
     return {"event_id": event_id, "project_id": project_id, "status": status, "created": True}
 
@@ -223,11 +242,89 @@ def capture(store, *, source, text, idempotency_key, project_id=None, source_ref
                              metadata={"client_metadata": metadata} if metadata else {})
 
 
-def _view(row):
+def capture_return(store, project_id, *, text, agent_name="", topic="", sensitivity="internal", idempotency_key=None):
+    """Retain the pasted source and section coordinates for human-led candidate review."""
+    from veda_export import RETURN_SECTIONS
+
+    project_id = store._project_id(project_id)
+    require_capture(project_id)
+    text = _validate_text(store, text, "回流纪要", MAX_CAPTURE_CHARS, allow_empty=False)
+    if not text.strip():
+        raise StoreError("请粘贴外部回流纪要。")
+    agent_name = _validate_text(store, agent_name, "来源助手", 120).strip()
+    topic = _validate_text(store, topic, "议题", 500).strip()
+    sensitivity = _selection(sensitivity, SENSITIVITIES, "sensitivity")
+    headings = {title: key for key, title in RETURN_SECTIONS.items()}
+    sections = []
+    lines = text.splitlines()
+    for number, line in enumerate(lines, start=1):
+        label = re.sub(r"^\s*(?:[#>*+\-]+\s*)*(?:(?:[1-4一二三四][.)、．）]|[（(][1-4一二三四][）)])\s*)?", "", line)
+        label, _, inline = re.sub(r"[*_`]+", "", label).strip().replace("：", ":", 1).partition(":")
+        if key := headings.get(label.strip()):
+            if sections:
+                sections[-1]["end_line"] = number - 1
+            sections.append({"key": key, "title": label.strip(), "heading_line": number,
+                             "start_line": number if inline.strip() else number + 1, "end_line": len(lines)})
+    missing = [title for key, title in RETURN_SECTIONS.items() if all(section["key"] != key for section in sections)]
+    # Restrict idempotency to this project, even when an external assistant reuses a key.
+    metadata = {"agent_name": agent_name, "topic": topic, "sections": sections, "missing_sections": missing}
+    digest = _digest(text)
+    signature = _digest(store._json([digest, agent_name, topic, sensitivity]))
+    raw_key = signature if idempotency_key is None else _validate_text(store, idempotency_key, "请求编号", 256, allow_empty=False)
+    key = _digest(store._json([project_id, raw_key]))
+    with store._transaction(write=True) as conn:
+        _target(store, conn, project_id)
+        prior = conn.execute("""
+            SELECT metadata_json FROM capture_events WHERE source=? AND idempotency_key=?
+            UNION ALL SELECT metadata_json FROM capture_sources WHERE source=? AND idempotency_key=?
+            """, (EXTERNAL_RETURN, key, EXTERNAL_RETURN, key)).fetchone()
+        if prior and json.loads(prior[0]).get("return_signature") != signature:
+            raise StoreError("此回流请求编号已用于一份不同的纪要。", 409)
+        receipt = _insert_event(store, conn, source=EXTERNAL_RETURN, text=text, idempotency_key=key,
+                                project_id=project_id, source_ref=agent_name, sensitivity=sensitivity,
+                                metadata={**metadata, "return_signature": signature})
+    packet = {"project_id": project_id, "event_ids": [receipt["event_id"]]}
+    return {**receipt, "sections": sections, "missing_sections": missing, "prepare_packet": packet,
+            "next_step": "请在授权宿主调用 veda_prepare_packet，按原文定位提炼候选并提交人工审核。"}
+
+
+def capture_processing_state(status, metadata, job_status=None):
+    if status in {"archived", "triaged"}:
+        return status
+    if status == "proposed":
+        return "candidate_generated"
+    if job_status == "failed" and status == "queued":
+        return "failed"
+    if metadata.get("egress_blocked"):
+        return "policy_blocked"
+    return "awaiting_host"
+
+
+def capture_processing_counts(conn, scopes=("*",)):
+    counts = dict.fromkeys(_PROCESSING_STATES, 0)
+    if not scopes:
+        return counts
+    scope_predicate = ""
+    parameters = []
+    if "*" not in scopes:
+        scope_predicate = " AND e.project_id IN (" + ",".join("?" for _ in scopes) + ")"
+        parameters = list(scopes)
+    rows = conn.execute("""
+        SELECT e.status, e.metadata_json, jobs.status
+          FROM capture_events e LEFT JOIN jobs ON jobs.id = 'capture:' || e.id
+         WHERE e.status IN ('inbox', 'queued', 'proposed')
+    """ + scope_predicate, parameters)
+    for status, metadata, job_status in rows:
+        counts[capture_processing_state(status, json.loads(metadata), job_status)] += 1
+    return counts
+
+
+def _view(row, *, job_status=None):
+    metadata = json.loads(row["metadata_json"])
     return {key: row[key] for key in (
         "id", "source", "source_ref", "project_id", "actor_id", "content_blob_sha256", "excerpt",
         "sensitivity", "status", "created_at", "updated_at"
-    )} | {"metadata": json.loads(row["metadata_json"])}
+    )} | {"metadata": metadata, "processing_state": capture_processing_state(row["status"], metadata, job_status)}
 
 
 def _source_counts(conn, ids):
@@ -294,24 +391,27 @@ def list_inbox(store, *, status=None, limit=100):
     params = []
     if "*" not in scopes:
         if not scopes:
-            return {"events": []}
-        predicates.append("project_id IN (" + ",".join("?" for _ in scopes) + ")")
+            return {"events": [], "processing_counts": dict.fromkeys(_PROCESSING_STATES, 0)}
+        predicates.append("e.project_id IN (" + ",".join("?" for _ in scopes) + ")")
         params.extend(scopes)
     if status is None:
-        predicates.append("status IN ('inbox', 'queued', 'proposed')")
+        predicates.append("e.status IN ('inbox', 'queued', 'proposed')")
     else:
-        predicates.append("status = ?")
+        predicates.append("e.status = ?")
         params.append(_selection(status, EVENT_STATUSES, "status"))
     where = " AND ".join(predicates)
     with store._read_transaction() as conn:
         rows = conn.execute(
-            f"SELECT * FROM capture_events WHERE {where} ORDER BY created_at DESC, id DESC LIMIT ?",
+            f"""SELECT e.*, jobs.status AS job_status FROM capture_events e
+                LEFT JOIN jobs ON jobs.id = 'capture:' || e.id
+                WHERE {where} ORDER BY e.created_at DESC, e.id DESC LIMIT ?""",
             (*params, limit),
         ).fetchall()
         counts = _source_counts(conn, [row["id"] for row in rows])
+        processing_counts = capture_processing_counts(conn, scopes)
     similar = _similar_events(rows) if status in (None, "inbox", "queued", "proposed") else {}
-    return {"events": [
-        {**_view(row), "duplicate_source_count": counts.get(row["id"], 0),
+    return {"processing_counts": processing_counts, "events": [
+        {**_view(row, job_status=row["job_status"]), "duplicate_source_count": counts.get(row["id"], 0),
          "possible_duplicates": similar.get(row["id"], [])}
         for row in rows
     ]}
@@ -331,11 +431,12 @@ def get_event(store, event_id):
     with store._read_transaction() as conn:
         row = _get_event(store, conn, event_id)
         blob = conn.execute("SELECT content FROM blobs WHERE sha256 = ?", (row["content_blob_sha256"],)).fetchone()
-        return {**_view(row), "text": blob["content"].decode("utf-8"),
+        job = conn.execute("SELECT status FROM jobs WHERE id=?", ("capture:" + event_id,)).fetchone()
+        return {**_view(row, job_status=job["status"] if job else None), "text": blob["content"].decode("utf-8"),
                 "duplicate_sources": _source_details(conn, event_id)}
 
 
-def assign_event(store, event_id, project_id):
+def assign_event(store, event_id, project_id, *, prepare=False):
     _require_reader()
     require_write()
     project_id = store._project_id(project_id)
@@ -344,17 +445,30 @@ def assign_event(store, event_id, project_id):
         row = _get_event(store, conn, event_id)
         _target(store, conn, project_id)
         if row["project_id"] == project_id and row["status"] != "archived":
-            return _view(row)
+            return _assignment_receipt(row, prepare)
         if row["project_id"] is not None or row["status"] != "inbox":
             raise StoreError("只能分派未归属且仍在收件箱的片段。", 409)
         metadata = json.loads(row["metadata_json"])
         metadata["assigned_by"] = principal().actor_id
+        external = metadata.get("import_format") == "external_markdown" or conn.execute("""
+            SELECT 1 FROM capture_sources WHERE event_id=? AND rolled_back_at IS NULL
+              AND json_extract(metadata_json, '$.import_format')='external_markdown' LIMIT 1
+            """, (event_id,)).fetchone() is not None
+        status = "inbox" if external or prepare else "queued"
         conn.execute(
-            "UPDATE capture_events SET project_id = ?, status = 'queued', metadata_json = ?, updated_at = ? WHERE id = ?",
-            (project_id, store._json(metadata), store._now(), event_id),
+            "UPDATE capture_events SET project_id = ?, status = ?, metadata_json = ?, updated_at = ? WHERE id = ?",
+            (project_id, status, store._json(metadata), store._now(), event_id),
         )
-        _queue(conn, event_id)
-        return _view(_get_event(store, conn, event_id))
+        if status == "queued":
+            _queue(conn, event_id)
+        return _assignment_receipt(_get_event(store, conn, event_id), prepare)
+
+
+def _assignment_receipt(row, prepare):
+    result = _view(row)
+    if prepare:
+        result["prepare_packet"] = {"project_id": row["project_id"], "event_ids": [row["id"]]}
+    return result
 
 
 def archive_event(store, event_id):
@@ -526,7 +640,26 @@ def _memory_items(document):
         yield title, "\n".join(buffer)
 
 
-def _parse_import(content, filename, title_filter):
+def _markdown_fragments(chats, filename, title_filter):
+    name = re.split(r"[/\\]", filename)[-1]
+    times, titles, entries = [], [], []
+    for number, (origin, messages) in enumerate(chats, 1):
+        if title_filter and title_filter not in (origin["title"] or name).casefold():
+            continue
+        titles.append(origin["title"] or name)
+        identity = origin["conversation_id"] or origin["deep_link"] or [name, number]
+        for index, (role, line, body, metadata) in enumerate(messages, 1):
+            source = {**origin, **metadata}
+            if instant := _timestamp(source["captured_at"]):
+                times.append(instant)
+            key = json.dumps(["external-markdown", origin["platform"], identity, source["message_ref"] or index], ensure_ascii=False)
+            ref = {"origin": source, "role": role, "file": name, "file_line": line,
+                   "source_ref": f"{name} L{line}", "import_format": "external_markdown"}
+            entries.extend(_fragments(body, ref, key))
+    return titles, times, entries
+
+
+def _parse_import(content, filename, title_filter, markdown_kind="auto"):
     if not isinstance(content, bytes) or not content:
         raise StoreError("导入文件为空。")
     if len(content) > MAX_IMPORT_BYTES:
@@ -540,7 +673,14 @@ def _parse_import(content, filename, title_filter):
         try:
             document = content.decode("utf-8-sig")
         except UnicodeError as error:
-            raise StoreError("Saved Memories Markdown 应为 UTF-8。") from error
+            raise StoreError("Markdown 应为 UTF-8。") from error
+        parsed = (parse_markdown_transcript(document, filename, force=markdown_kind == "conversation")
+                  if markdown_kind != "saved_memories" else None)
+        if parsed is not None:
+            titles, times, entries = _markdown_fragments(parsed, filename, title_filter)
+            return {"format": "external_markdown", "conversation_count": len(titles), "conversation_titles": titles,
+                    "time_range": {"from": min(times), "to": max(times)} if times else None,
+                    "input_duplicate_count": 0}, entries
         entries = [
             fragment
             for title, entry in _memory_items(document)
@@ -549,7 +689,7 @@ def _parse_import(content, filename, title_filter):
         ]
         count, times, kind = 0, [], "saved_memories"
     else:
-        raise StoreError("请选择 ChatGPT ZIP、conversations.json 或 Saved Memories Markdown。")
+        raise StoreError("请选择 ChatGPT ZIP、conversations.json 或 Markdown。")
     unique = {}
     for entry in entries:
         unique.setdefault((entry.key, _digest(entry.text)), entry)
@@ -570,7 +710,55 @@ def _import_args(store, project_id, filename, title_filter, offset, limit):
     return project_id, filename, title_filter, offset, limit
 
 
-def _import_requests(conn, entries):
+def _parse_import_input(store, content, filename, title_filter, markdown_kind, project_id, sensitivity):
+    _selection(markdown_kind, {"auto", "conversation", "saved_memories"}, "markdown_kind")
+    if isinstance(content, list):
+        if not 1 <= len(content) <= 100:
+            raise StoreError("批量导入需要 1 至 100 个 Markdown 文件。")
+        if sum(len(data) for _, data in content) > MAX_IMPORT_BYTES:
+            raise StoreError("单批导入合计上限为 16 MiB。", 413)
+        infos, entries, signature = [], [], []
+        for name, data in content:
+            name = _validate_text(store, name, "filename", 1000, allow_empty=False)
+            if PurePosixPath(name).suffix.casefold() not in {".md", ".markdown"}:
+                raise StoreError("多文件批量导入仅支持 Markdown。")
+            summary, fragments = _parse_import(data, name, title_filter, "conversation")
+            infos.append(summary)
+            entries.extend(fragments)
+            signature.append([name, hashlib.sha256(data).hexdigest()])
+        dates = [item["time_range"] for item in infos if item["time_range"]]
+        info = {"format": "external_markdown", "conversation_count": sum(item["conversation_count"] for item in infos),
+                "conversation_titles": [title for item in infos for title in item["conversation_titles"]],
+                "time_range": {"from": min(item["from"] for item in dates), "to": max(item["to"] for item in dates)} if dates else None,
+                "input_duplicate_count": 0}
+        content_hash = store._payload_hash(signature)
+    else:
+        info, entries = _parse_import(content, filename, title_filter, markdown_kind)
+        content_hash = hashlib.sha256(content).hexdigest()
+    if info["format"] == "external_markdown":
+        scoped = {}
+        for item in entries:
+            key = store._payload_hash([project_id, sensitivity, item.key])
+            scoped.setdefault((key, _digest(item.text)), _Fragment(key, item.text, item.ref))
+        info["input_duplicate_count"] = len(entries) - len(scoped)
+        return info, list(scoped.values()), "manual", content_hash
+    return info, entries, "chatgpt_export", content_hash
+
+
+def _import_key_matches(conn, keys, source):
+    placeholders = ", ".join("?" for _ in keys)
+    return conn.execute(f"""
+        SELECT idempotency_key, project_id, content_blob_sha256, id AS event_id, status, NULL AS rolled_back_at
+        FROM capture_events WHERE source=? AND idempotency_key IN ({placeholders})
+        UNION ALL
+        SELECT occurrence.idempotency_key, event.project_id, event.content_blob_sha256, event.id, event.status,
+               occurrence.rolled_back_at
+        FROM capture_sources AS occurrence JOIN capture_events AS event ON event.id=occurrence.event_id
+        WHERE occurrence.source=? AND occurrence.idempotency_key IN ({placeholders})
+        """, (source, *keys, source, *keys))
+
+
+def _import_requests(conn, entries, source):
     """Keep persisted source keys valid and give changed source text its own key."""
     candidates = []
     for entry in entries:
@@ -579,16 +767,7 @@ def _import_requests(conn, entries):
     keys = list(dict.fromkeys(key for entry, _, changed_key in candidates for key in (entry.key, changed_key)))
     previous = {}
     for offset in range(0, len(keys), 200):
-        chunk = keys[offset:offset + 200]
-        placeholders = ", ".join("?" for _ in chunk)
-        matches = conn.execute(f"""
-            SELECT idempotency_key, project_id, content_blob_sha256 FROM capture_events
-            WHERE source = 'chatgpt_export' AND idempotency_key IN ({placeholders})
-            UNION ALL
-            SELECT occurrence.idempotency_key, event.project_id, event.content_blob_sha256
-            FROM capture_sources AS occurrence JOIN capture_events AS event ON event.id = occurrence.event_id
-            WHERE occurrence.source = 'chatgpt_export' AND occurrence.idempotency_key IN ({placeholders})
-            """, (*chunk, *chunk))
+        matches = _import_key_matches(conn, keys[offset:offset + 200], source)
         previous.update((row["idempotency_key"], row) for row in matches)
     first_digests = {}
     result = []
@@ -597,6 +776,11 @@ def _import_requests(conn, entries):
         original_digest = original["content_blob_sha256"] if original is not None else first_digests.setdefault(entry.key, digest)
         key = entry.key if digest == original_digest else changed_key
         match = previous.get(key)
+        while source == "manual" and match is not None and (match["status"] == "archived" or match["rolled_back_at"]):
+            # The original receipt is immutable. A later batch may import the same
+            # transcript again without reactivating the rolled-back event.
+            key = _digest(f"{key}\n{match['event_id']}")
+            match = _import_key_matches(conn, [key], source).fetchone()
         result.append((entry, key, digest, match is not None and _allowed(match["project_id"])))
     return result
 
@@ -616,13 +800,13 @@ def _known_content(conn, digests, project_id, sensitivity):
 
 
 def import_preview(store, content, filename, *, project_id=None, title_filter="", offset=0, limit=50,
-                   sensitivity="internal"):
+                   sensitivity="internal", markdown_kind="auto"):
     project_id, filename, title_filter, offset, limit = _import_args(store, project_id, filename, title_filter, offset, limit)
     sensitivity = _selection(sensitivity, SENSITIVITIES, "sensitivity")
-    info, entries = _parse_import(content, filename, title_filter)
+    info, entries, source, _ = _parse_import_input(store, content, filename, title_filter, markdown_kind, project_id, sensitivity)
     with store._read_transaction() as conn:
         _target(store, conn, project_id)
-        requests = _import_requests(conn, entries)
+        requests = _import_requests(conn, entries, source)
         digests = list(dict.fromkeys(digest for _, _, digest, _ in requests))
         seen = _known_content(conn, digests, project_id, sensitivity)
     duplicates = {}
@@ -651,14 +835,14 @@ def _check_batch_access(batch):
 
 
 def import_commit(store, content, filename, *, batch_id, project_id=None, title_filter="", offset=0, limit=50,
-                  sensitivity="internal"):
+                  sensitivity="internal", markdown_kind="auto"):
     require_write()
     project_id, filename, title_filter, offset, limit = _import_args(store, project_id, filename, title_filter, offset, limit)
     batch_id = _validate_text(store, batch_id, "batch_id", 256, allow_empty=False)
     sensitivity = _selection(sensitivity, SENSITIVITIES, "sensitivity")
-    info, entries = _parse_import(content, filename, title_filter)
+    info, entries, source, digest = _parse_import_input(store, content, filename, title_filter, markdown_kind, project_id, sensitivity)
     import_hash = store._payload_hash({
-        "content": hashlib.sha256(content).hexdigest(), "project_id": project_id, "format": info["format"],
+        "content": digest, "project_id": project_id, "format": info["format"],
         "title_filter": title_filter, "sensitivity": sensitivity,
     })
     with store._transaction(write=True) as conn:
@@ -684,12 +868,13 @@ def import_commit(store, content, filename, *, batch_id, project_id=None, title_
                 raise StoreError("批次中的此分页已提交，请保持原 limit 重试。", 409)
             return json.loads(prior["receipt_json"])
         created_ids, duplicate_ids = [], []
-        page = _import_requests(conn, entries)[offset:offset + limit]
+        page = _import_requests(conn, entries, source)[offset:offset + limit]
+        markdown = info["format"] == "external_markdown"
         for entry, key, _, _ in page:
-            event = _insert_event(store, conn, source="chatgpt_export", text=entry.text,
+            event = _insert_event(store, conn, source=source, text=entry.text,
                                   idempotency_key=key, project_id=project_id,
-                                  source_ref=store._json(entry.ref), sensitivity=sensitivity,
-                                  metadata={"batch_id": batch_id, **entry.ref})
+                                  source_ref=entry.ref["source_ref"] if markdown else store._json(entry.ref),
+                                  sensitivity=sensitivity, metadata={"batch_id": batch_id, **entry.ref}, queue=not markdown)
             if event["created"]:
                 created_ids.append(event["event_id"])
                 conn.execute("INSERT INTO capture_import_events(batch_id, event_id) VALUES (?, ?)",
@@ -783,3 +968,19 @@ def import_rollback(store, batch_id):
             UPDATE capture_import_batches SET rolled_back_at = ?, rolled_back_by = ?, rollback_json = ? WHERE id = ?
             """, (store._now(), principal().actor_id, store._json(result), batch_id))
         return result
+
+
+def triage_event(store, event_id, choice):
+    """Keep all source bytes; deferral is reversible and never assigns a project."""
+    _require_reader()
+    require_write()
+    choice = _selection(choice, {"keep", "later", "resume"}, "triage")
+    with store._transaction(write=True) as conn:
+        row = _get_event(store, conn, event_id)
+        if row["status"] not in ("inbox", "queued"):
+            raise StoreError("片段已进入审阅或归档。", 409)
+        metadata = json.loads(row["metadata_json"])
+        metadata.update(triage=choice, triaged_by=principal().actor_id)
+        conn.execute("UPDATE capture_events SET metadata_json=?, updated_at=? WHERE id=?",
+                     (store._json(metadata), store._now(), event_id))
+        return _view(_get_event(store, conn, event_id))
